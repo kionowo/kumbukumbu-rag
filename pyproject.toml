@@ -1,0 +1,169 @@
+[build-system]
+requires = ["maturin>=1.0,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "kumbukumbu-rag"
+version = "0.1.0"
+description = "High-performance RAG system with Rust core and Python bindings"
+readme = "README.md"
+license = {text = "Apache-2.0"}
+authors = [
+    {name = "Kionowo", email = "support@kumbukumbu.dev"},
+]
+keywords = ["rag", "retrieval", "augmented", "generation", "ml"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: Apache Software License",
+    "Programming Language :: Rust",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Software Development :: Libraries",
+]
+# The versions CI tests. The ceiling moves when CI runs the next one.
+requires-python = ">=3.12,<3.15"
+dependencies = [
+    "numpy>=2.0.0,<3.0.0",
+    "pydantic>=2.12.0,<3.0.0",
+]
+
+[project.optional-dependencies]
+pinecone = [
+    "pinecone-client>=3.0.0",
+]
+# `kumbukumbu_rag.rag.checkpointing` (LangGraph state in Postgres). Nothing
+# else in the package imports it, so the base install does not carry it.
+checkpointing = [
+    "langgraph-checkpoint-postgres>=2.0.0",
+    "psycopg[binary]>=3.2.0",
+    "psycopg-pool>=3.2.0",
+]
+dev = [
+    "pytest>=8.4.0",
+    "pytest-cov>=4.0.0",
+    "pytest-asyncio>=0.24.0",
+    "pytest-pythonpath>=0.7.3",
+    # The e2e vector-store test bounds itself with @pytest.mark.timeout, which
+    # --strict-markers refuses without the plugin that defines it.
+    "pytest-timeout>=2.3.0",
+    # test_checkpointing_pool imports the module the `checkpointing` extra serves.
+    "kumbukumbu-rag[checkpointing]",
+    "qdrant-client>=1.7.0",
+    # Thirteen tests import it. Undeclared, they skipped on every machine that
+    # had not installed it by hand — which reads as coverage that is optional
+    # and is really coverage that was absent.
+    "networkx>=3.0",
+    "black>=26.0.0",
+    "isort>=5.11.0",
+    "mypy>=1.19.0",
+    "ruff>=0.14.0",
+]
+docs = [
+    "sphinx>=6.0.0",
+    "sphinx-rtd-theme>=1.2.0",
+]
+all = [
+    "kumbukumbu-rag[dev,docs]"
+]
+
+[project.urls]
+Homepage = "https://github.com/kionowo/kumbukumbu-rag"
+Documentation = "https://github.com/kionowo/kumbukumbu-rag#readme"
+Repository = "https://github.com/kionowo/kumbukumbu-rag.git"
+"Bug Tracker" = "https://github.com/kionowo/kumbukumbu-rag/issues"
+
+[tool.maturin]
+manifest-path = "rust/python/Cargo.toml"
+python-source = "python/src"
+module-name = "kumbukumbu_rag.kumbukumbu_rag"
+features = ["pyo3/extension-module"]
+
+[tool.black]
+line-length = 120
+target-version = ["py312"]
+
+[tool.isort]
+profile = "black"
+line_length = 120
+known_first_party = ["kumbukumbu_rag", "tests"]
+py_version = 312
+
+[tool.mypy]
+# Pydantic models: without the plugin every Field(default=...) reads as required.
+plugins = ["pydantic.mypy"]
+# 3.12, the oldest version `requires-python` allows. At 3.9 current mypy
+# refuses to start at all — "Python 3.9 is not supported (must be 3.10 or
+# higher)" — so this step has been dying before it checked a single file.
+python_version = "3.12"
+warn_return_any = true
+warn_unused_configs = true
+disallow_untyped_defs = false
+
+[tool.pytest.ini_options]
+testpaths = ["python/tests", "rust/python/tests"]
+python_files = ["test_*.py", "*_test.py"]
+python_classes = ["Test*"]
+python_functions = ["test_*"]
+# `python` so the tests' own `tests.fixtures` package resolves; without it
+# three modules failed at collection on every machine.
+pythonpath = ["python/src", "python"]
+addopts = [
+    "-v",
+    "--strict-markers",
+    "--cov=python/src/kumbukumbu_rag",
+    "--cov-report=html:htmlcov",
+    "--cov-report=term-missing:skip-covered",
+    "--cov-report=xml",
+    "--cov-fail-under=70",
+    "-p", "no:warnings",
+]
+asyncio_mode = "auto"
+markers = [
+    "unit: Unit tests for individual components",
+    "integration: Integration tests combining multiple components",
+    "e2e: End-to-end tests with full workflows",
+    "benchmark: Performance benchmark tests",
+    "memory: Memory profiling tests",
+    "slow: Tests that take significant time to run",
+    "requires_rust: Tests that require Rust bindings",
+    "requires_openai: Tests that require OpenAI API key",
+    "requires_vectorstore: Tests that require external vector store (e.g. Qdrant)",
+]
+
+[tool.ruff]
+line-length = 120
+target-version = "py312"
+
+# Under `lint`, where ruff has wanted it for several releases: at the top
+# level it only warns today and will stop being read.
+[tool.ruff.lint]
+select = ["E", "F", "W", "B", "I"]
+
+# The same first-party set as [tool.isort]: with `tests` unknown to ruff the
+# two disagreed about a blank line, and each undid the other.
+[tool.ruff.lint.isort]
+known-first-party = ["kumbukumbu_rag", "tests"]
+
+[tool.coverage.run]
+branch = true
+source = ["python/src/kumbukumbu_rag"]
+omit = [
+    "*/tests/*",
+    "*/test_*.py",
+    "*/__init__.py",
+]
+
+[tool.coverage.report]
+exclude_lines = [
+    "pragma: no cover",
+    "def __repr__",
+    "raise AssertionError",
+    "raise NotImplementedError",
+    "if __name__ == .__main__.:",
+    "if TYPE_CHECKING:",
+    "class .*\\bProtocol\\):",
+    "@(abc\\.)?abstractmethod",
+]

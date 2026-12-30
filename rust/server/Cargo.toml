@@ -1,0 +1,31 @@
+[package]
+name = "kumbukumbu-rag-server"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "kumbukumbu-rag-server"
+path = "src/main.rs"
+
+[dependencies]
+kumbukumbu-rag-core = { path = "../core" }
+async-trait = { workspace = true }
+tokio = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+axum = "0.8.8"
+tower = "0.5"
+tower-http = { version = "0.7", features = ["trace", "cors"] }
+jiff = "1"
+num_cpus = "1.16"
+subtle = "2.6"
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
+http-body-util = "0.1"
+serial_test = "4"

@@ -1,0 +1,109 @@
+# Rust
+/target/
+rust/target/
+Cargo.lock
+!rust/Cargo.lock
+**/*.rs.bk
+*.pdb
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+pip-wheel-metadata/
+share/python-wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+MANIFEST
+.pytest_cache/
+.coverage
+htmlcov/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+ENV/
+env/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+*.iml
+
+# Build artifacts
+dist/
+build/
+*.whl
+*.tar.gz
+
+# Testing
+.tox/
+.hypothesis/
+*.cover
+.benchmarks/
+
+# Documentation
+docs/_build/
+site/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Environment
+.env
+.env.local
+*.pem
+
+# Generated artifacts
+coverage.xml
+coverage/
+
+# Tool state / runtime
+.jagora/
+dump.rdb
+# Anchored: unanchored, this pattern matches a directory of that name at ANY
+# depth, including inside the source tree, where a new file would never be
+# added and nobody would be told. It means the runtime directory at the
+# repository root.
+/data/
+# The disk cache, written wherever the process runs — tests run from `python/`,
+# so it lands there. Named rather than swallowed by a bare `data/`: this is a
+# cache directory and nothing else is called that.
+enterprise_cache/
+
+# Local ONNX model artifacts (downloaded; baked into the Docker image at build)
+/models/
+
+# Local tooling: caches and wiring, regenerable.
+/graft/
+/.ignore
+/.mcp.json
+/.claude/
+
+# Captured console output: run the command again instead of keeping it.
+/*.log
+/*_OUTPUT.txt
+/BENCHMARK_RESULTS*.txt
+
+# `pip install numpy>=2.0.0` unquoted redirects into a file named `=2.0.0`.
+/=*

@@ -1,0 +1,120 @@
+version: '3.9'
+
+# Unified development environment for Kumbukumbu RAG
+# Includes Python dev, Rust dev, Qdrant, and optional PostgreSQL
+
+services:
+  # Python Development Environment
+  python-dev:
+    image: python:3.12-slim
+    container_name: kumbukumbu-python-dev
+    environment:
+      - KUMBUKUMBU_RAG_ALLOW_INSECURE=true  # Development only — bypasses API key auth
+      - PYTHONUNBUFFERED=1
+      - PYTHONDONTWRITEBYTECODE=1
+      - OPENAI_API_KEY=${OPENAI_API_KEY:-}
+      - KUMBUKUMBU_RAG_QDRANT_URL=http://qdrant:6333
+      - DATABASE_URL=postgresql://${KUMBUKUMBU_DB_USER:-kumbukumbu}:${KUMBUKUMBU_DB_PASSWORD:-dev}@postgres:5432/${KUMBUKUMBU_DB_NAME:-kumbukumbu}
+      - RUST_LOG=info
+    volumes:
+      - .:/workspace
+      - kumbukumbu-python-venv:/usr/local/lib/python3.12/site-packages
+      - kumbukumbu-pip-cache:/root/.cache/pip
+    working_dir: /workspace
+    command: sleep infinity
+    networks:
+      - kumbukumbu-dev
+    depends_on:
+      - qdrant
+    ports:
+      - "8000:8000"
+      - "8080:8080"
+
+  # Rust Development Environment
+  rust-dev:
+    image: rust:1.83-bookworm
+    container_name: kumbukumbu-rust-dev
+    environment:
+      - KUMBUKUMBU_RAG_ALLOW_INSECURE=true  # Development only — bypasses API key auth
+      - RUST_BACKTRACE=1
+      - CARGO_INCREMENTAL=1
+      - PYO3_USE_ABI3_FORWARD_COMPATIBILITY=1
+      - RUSTFLAGS=-D warnings
+    volumes:
+      - .:/workspace
+      - kumbukumbu-cargo-registry:/usr/local/cargo/registry
+      - kumbukumbu-cargo-git:/usr/local/cargo/git
+      - kumbukumbu-cargo-target:/workspace/target
+    working_dir: /workspace
+    command: sleep infinity
+    networks:
+      - kumbukumbu-dev
+
+  # Qdrant Vector Database
+  qdrant:
+    image: qdrant/qdrant:v1.21.0
+    container_name: kumbukumbu-qdrant
+    environment:
+      - QDRANT_API_KEY=${QDRANT_API_KEY:?Set QDRANT_API_KEY}
+    volumes:
+      - kumbukumbu-qdrant-data:/qdrant/storage
+    networks:
+      - kumbukumbu-dev
+    ports:
+      - "6333:6333"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:6333/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    restart: unless-stopped
+
+  # PostgreSQL Database (optional - use with --profile postgres)
+  postgres:
+    image: postgres:16-alpine
+    container_name: kumbukumbu-postgres
+    environment:
+      - POSTGRES_DB=${KUMBUKUMBU_DB_NAME:-kumbukumbu}
+      - POSTGRES_USER=${KUMBUKUMBU_DB_USER:-kumbukumbu}
+      - POSTGRES_PASSWORD=${KUMBUKUMBU_DB_PASSWORD:?Set KUMBUKUMBU_DB_PASSWORD}
+    volumes:
+      - kumbukumbu-postgres-data:/var/lib/postgresql/data
+    networks:
+      - kumbukumbu-dev
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U kumbukumbu"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    restart: unless-stopped
+    profiles:
+      - postgres
+
+volumes:
+  # Python environment
+  kumbukumbu-python-venv:
+    driver: local
+  kumbukumbu-pip-cache:
+    driver: local
+
+  # Rust build cache (critical for fast incremental builds)
+  kumbukumbu-cargo-registry:
+    driver: local
+  kumbukumbu-cargo-git:
+    driver: local
+  kumbukumbu-cargo-target:
+    driver: local
+
+  # Database volumes
+  kumbukumbu-qdrant-data:
+    driver: local
+  kumbukumbu-postgres-data:
+    driver: local
+
+networks:
+  kumbukumbu-dev:
+    driver: bridge

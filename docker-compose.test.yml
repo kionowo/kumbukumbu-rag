@@ -1,0 +1,29 @@
+# Test services for kumbukumbu-rag integration testing
+
+services:
+  # Qdrant for vector storage testing
+  qdrant-test:
+    image: qdrant/qdrant:v1.21.0
+    container_name: kumbukumbu-rag-qdrant-test
+    ports:
+      - "6333:6333"
+    volumes:
+      - qdrant-test-data:/qdrant/storage
+    environment:
+      - QDRANT_API_KEY=${QDRANT_API_KEY:-test-api-key}
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:6333/health"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    networks:
+      - kumbukumbu-rag-test
+
+volumes:
+  qdrant-test-data:
+    driver: local
+
+networks:
+  kumbukumbu-rag-test:
+    driver: bridge

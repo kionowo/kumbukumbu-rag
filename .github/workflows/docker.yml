@@ -1,0 +1,33 @@
+name: Docker images
+
+# Builds the image for each supported Python, on Intel/AMD and on ARM machines,
+# and runs it. It pushes nothing.
+# `workflow_call`: ci.yml runs this one.
+on:
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  images:
+    name: One image per Python (${{ matrix.arch }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            os: ubuntu-latest
+          - arch: arm64
+            os: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # One job for the three: they share the Rust stage and the models.
+      - name: Build and test
+        run: scripts/build_images.sh kumbukumbu-rag ci

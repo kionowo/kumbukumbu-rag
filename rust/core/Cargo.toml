@@ -1,0 +1,67 @@
+[package]
+name = "kumbukumbu-rag-core"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
+description = "High-performance Retrieval-Augmented Generation (RAG) core library with semantic chunking and vector search"
+keywords = ["rag", "retrieval", "embeddings", "vector-search", "nlp"]
+categories = ["algorithms", "science", "text-processing"]
+readme = "README.md"
+
+[dependencies]
+# Fetched from its own repository at a pinned revision, not from a path beside
+# this checkout. A path dependency made this repository unbuildable on its own:
+# a fresh clone, and every CI run, had to also clone the sibling at exactly the
+# right relative place — `actions/checkout` cannot even write there, so the
+# workflow copied it into position by hand.
+#
+# Raising it is deliberate: push the sibling, then bump `rev` here. That is the
+# point — a shared crate changing under two products without either saying so
+# is how a repair lands on one side only.
+#
+# For local work against an edited sibling, override it OUTSIDE this repository
+# (`cargo` reads `.cargo/config.toml` from parent directories too) — a `paths`
+# entry committed here would break CI, where the sibling is not on disk and a
+# missing override path is a hard error, not a warning.
+kumbukumbu-embeddings = { git = "https://github.com/kionowo/kumbukumbu-embeddings", rev = "e664d2c", version = "0.1.0" }
+tokio = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tracing = { workspace = true }
+thiserror = { workspace = true }
+anyhow = { workspace = true }
+regex = { workspace = true }
+unicode-segmentation = { workspace = true }
+lazy_static = { workspace = true }
+ndarray = { workspace = true }
+async-trait = { workspace = true }
+qdrant-client = { workspace = true }
+reqwest = { workspace = true }
+ort = { workspace = true }
+tokenizers = { workspace = true }
+lru = { workspace = true }
+redis = { workspace = true }
+blake3 = { workspace = true }
+
+[dev-dependencies]
+criterion = { version = "0.8", features = ["html_reports"] }
+
+[[bench]]
+name = "chunking_bench"
+harness = false
+
+[[bench]]
+name = "vector_search_bench"
+harness = false
+
+[[bench]]
+name = "embeddings_bench"
+harness = false
+
+[[bench]]
+name = "cache_bench"
+harness = false

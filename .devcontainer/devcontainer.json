@@ -1,0 +1,141 @@
+{
+  "name": "Kumbukumbu RAG - Python + Rust",
+  "description": "Development environment for Kumbukumbu RAG with Python bindings and Rust core",
+  
+  "dockerComposeFile": [
+    "../docker-compose.dev.yml"
+  ],
+  
+  "service": "python-dev",
+  
+  "workspaceFolder": "/workspace",
+  
+  "workspaceMount": "source=${localWorkspaceFolder},target=/workspace,type=bind,consistency=consistent",
+  
+  "features": {
+    "ghcr.io/devcontainers/features/common-utils:2": {
+      "installZsh": true,
+      "installOhMyZsh": true,
+      "upgradePackages": true
+    },
+    "ghcr.io/devcontainers/features/git:1": {},
+    "ghcr.io/devcontainers/features/docker-in-docker:2": {}
+  },
+  
+  "remoteUser": "vscode",
+  
+  "customizations": {
+    "vscode": {
+      "extensions": [
+        "ms-python.python",
+        "ms-python.vscode-pylance",
+        "ms-python.debugpy",
+        "rust-lang.rust-analyzer",
+        "vadimcn.vscode-lldb",
+        "ms-vscode.makefile-tools",
+        "ms-azuretools.vscode-docker",
+        "charliermarsh.ruff",
+        "ms-vscode.cmake-tools",
+        "eamodio.gitlens",
+        "GitHub.copilot",
+        "ms-vscode-remote.remote-containers"
+      ],
+      "settings": {
+        "python.defaultInterpreterPath": "/usr/local/bin/python",
+        "python.linting.enabled": true,
+        "python.linting.ruffEnabled": true,
+        "python.linting.ruffArgs": [
+          "--line-length=120",
+          "--select=E,F,W,B,I"
+        ],
+        "python.formatting.provider": "black",
+        "python.formatting.blackPath": "/usr/local/bin/black",
+        "python.formatting.blackArgs": [
+          "--line-length=120"
+        ],
+        "[python]": {
+          "editor.formatOnSave": true,
+          "editor.codeActionsOnSave": {
+            "source.organizeImports": "explicit"
+          },
+          "editor.defaultFormatter": "ms-python.python"
+        },
+        "[rust]": {
+          "editor.formatOnSave": true,
+          "editor.defaultFormatter": "rust-lang.rust-analyzer",
+          "editor.codeActionsOnSave": {
+            "source.fixAll.clippy": "explicit"
+          }
+        },
+        "rust-analyzer.checkOnSave.command": "clippy",
+        "rust-analyzer.checkOnSave.extraArgs": [
+          "--all-targets",
+          "--all-features"
+        ],
+        "rust-analyzer.inlayHints.enable": true,
+        "rust-analyzer.inlayHints.closureCaptureHints.enable": true,
+        "terminal.integrated.defaultProfile.linux": "zsh",
+        "files.watcherExclude": {
+          "**/target/**": true,
+          "**/.cargo/**": true,
+          "**/node_modules/**": true
+        }
+      }
+    }
+  },
+  
+  "forwardPorts": [
+    8000,
+    6333,
+    5432,
+    8080
+  ],
+  
+  "portAttributes": {
+    "8000": {
+      "label": "RAG Server",
+      "onAutoForward": "notify"
+    },
+    "6333": {
+      "label": "Qdrant Vector DB",
+      "onAutoForward": "notify"
+    },
+    "5432": {
+      "label": "PostgreSQL (optional)",
+      "onAutoForward": "silent"
+    },
+    "8080": {
+      "label": "CLI Server",
+      "onAutoForward": "notify"
+    }
+  },
+  
+  "mounts": [
+    "source=kumbukumbu-cargo-registry,target=/usr/local/cargo/registry,type=volume",
+    "source=kumbukumbu-cargo-git,target=/usr/local/cargo/git,type=volume",
+    "source=kumbukumbu-cargo-target,target=/workspace/target,type=volume",
+    "source=kumbukumbu-python-venv,target=/usr/local/lib/python3.12/site-packages,type=volume"
+  ],
+  
+  "containerEnv": {
+    "RUST_BACKTRACE": "1",
+    "CARGO_INCREMENTAL": "1",
+    "PYO3_USE_ABI3_FORWARD_COMPATIBILITY": "1",
+    "RUSTFLAGS": "-D warnings",
+    "PYTHONUNBUFFERED": "1",
+    "PYTHONDONTWRITEBYTECODE": "1",
+    "OPENAI_API_KEY": "${localEnv:OPENAI_API_KEY:}",
+    "KUMBUKUMBU_RAG_QDRANT_URL": "http://qdrant:6333",
+    "DATABASE_URL": "postgresql://kumbukumbu:kumbukumbu@postgres:5432/kumbukumbu"
+  },
+  
+  "postCreateCommand": "bash .devcontainer/post-create.sh",
+  
+  "remoteEnv": {
+    "PATH": "${containerEnv:PATH}:/workspace/.cargo/bin"
+  },
+  
+  "otherPortsAttributes": {
+    "onAutoForward": "silent"
+  }
+}
