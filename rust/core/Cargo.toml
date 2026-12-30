@@ -39,6 +39,7 @@ unicode-segmentation = { workspace = true }
 lazy_static = { workspace = true }
 ndarray = { workspace = true }
 async-trait = { workspace = true }
+futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
 qdrant-client = { workspace = true }
 reqwest = { workspace = true }
 ort = { workspace = true }

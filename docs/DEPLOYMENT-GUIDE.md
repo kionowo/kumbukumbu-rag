@@ -424,6 +424,11 @@ in for your decision.
 | `KUMBUKUMBU_RAG_HYDRATE_MAX` | No | Most points read back from the collection at startup (default `1000000`). A collection larger than this hydrates incompletely, which is the refusal below. |
 | `KUMBUKUMBU_RAG_ALLOW_PARTIAL_HYDRATION` | No | **Escape hatch.** Restart reconstruction stopped short of the whole collection, so the server refuses to start rather than search a half-restored index. `1` starts anyway, and `/health/ready` answers `503` until restoration completes. |
 
+The text and metadata of the documents stay in Qdrant and are read from there
+when a document is opened or listed. The server keeps only identifiers: its
+memory follows the number of documents, not their size, and a restart reads no text.
+While Qdrant does not answer, `/documents` answers `503`.
+
 **Embeddings**
 
 | Variable | Required | Description |

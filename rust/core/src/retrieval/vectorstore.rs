@@ -247,6 +247,15 @@ pub struct ScrollAllResult {
     pub reason: Option<String>,
 }
 
+/// How a scan of every point ended (see [`VectorStore::scan_fields`]).
+#[derive(Debug, Clone, Default)]
+pub struct ScanOutcome {
+    /// True only when every stored point was visited.
+    pub complete: bool,
+    /// Human-readable reason when `complete == false`.
+    pub reason: Option<String>,
+}
+
 /// Trait for pluggable vector store backends.
 ///
 /// Mutation methods take `&self` (NOT `&mut self`): the Qdrant backend is
@@ -369,6 +378,44 @@ pub trait VectorStore: Send + Sync {
             points: Vec::new(),
             complete: true,
             reason: None,
+        })
+    }
+
+    /// The points stored under `ids`, payloads included, in no particular
+    /// order; an unknown id is simply absent. The vectors may be left empty.
+    /// The default reads everything (correct but not selective); the Qdrant and
+    /// in-memory backends look the ids up.
+    async fn get_points(&self, ids: &[u64]) -> crate::Result<Vec<Point>> {
+        let wanted: std::collections::HashSet<u64> = ids.iter().copied().collect();
+        let all = self.scroll_all().await?;
+        Ok(all
+            .points
+            .into_iter()
+            .filter(|p| wanted.contains(&p.id))
+            .collect())
+    }
+
+    /// Visit every stored point with only the named top-level payload `fields`,
+    /// one at a time: what a restart needs of a corpus is small beside its text,
+    /// and holding all of it at once is what a restart must not do. Same
+    /// completeness contract as [`scroll_all`](Self::scroll_all), which the
+    /// default is built on; Qdrant selects the fields server-side, page by page.
+    async fn scan_fields(
+        &self,
+        fields: &[&str],
+        visit: &mut (dyn FnMut(Point) + Send),
+    ) -> crate::Result<ScanOutcome> {
+        let all = self.scroll_all().await?;
+        for mut point in all.points {
+            if let Some(Value::Object(payload)) = point.payload.as_mut() {
+                payload.retain(|key, _| fields.contains(&key.as_str()));
+            }
+            point.vector = Vec::new();
+            visit(point);
+        }
+        Ok(ScanOutcome {
+            complete: all.complete,
+            reason: all.reason,
         })
     }
 
@@ -569,6 +616,19 @@ impl VectorStore for InMemoryVectorStore {
         });
         results.truncate(k);
         Ok(results)
+    }
+
+    async fn get_points(&self, ids: &[u64]) -> crate::Result<Vec<Point>> {
+        let inner = self.inner.read().expect("in-memory store lock poisoned");
+        Ok(ids
+            .iter()
+            .filter(|id| inner.vectors.contains_key(id))
+            .map(|id| Point {
+                id: *id,
+                vector: Vec::new(),
+                payload: inner.metadata.get(id).cloned(),
+            })
+            .collect())
     }
 
     async fn scroll_all(&self) -> crate::Result<ScrollAllResult> {
@@ -832,6 +892,87 @@ impl QdrantVectorStore {
     }
 }
 
+/// A Qdrant point as this crate's, without its vector; `None` for a UUID id,
+/// which nothing here writes.
+fn as_point(
+    id: Option<qdrant_client::qdrant::PointId>,
+    payload: impl serde::Serialize,
+) -> Option<Point> {
+    use qdrant_client::qdrant::point_id::PointIdOptions;
+    match id.and_then(|p| p.point_id_options) {
+        Some(PointIdOptions::Num(id)) => Some(Point {
+            id,
+            vector: Vec::new(),
+            payload: serde_json::to_value(payload).ok(),
+        }),
+        _ => None,
+    }
+}
+
+impl QdrantVectorStore {
+    /// Visit every point with the payload `selector` lets through.
+    async fn scan(
+        &self,
+        selector: qdrant_client::qdrant::with_payload_selector::SelectorOptions,
+        visit: &mut (dyn FnMut(Point) + Send),
+    ) -> crate::Result<ScanOutcome> {
+        use qdrant_client::qdrant::ScrollPointsBuilder;
+
+        // Safety cap so a pathologically large collection can't exhaust memory
+        // during restore. Tunable via env for large corpora.
+        let max_points: usize = std::env::var("KUMBUKUMBU_RAG_HYDRATE_MAX")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1_000_000);
+
+        let mut seen = 0usize;
+        let mut offset: Option<qdrant_client::qdrant::PointId> = None;
+        loop {
+            let mut builder = ScrollPointsBuilder::new(&self.config.collection_name)
+                .limit(256)
+                .with_payload(selector.clone())
+                .with_vectors(false);
+            if let Some(o) = offset.clone() {
+                builder = builder.offset(o);
+            }
+            let resp =
+                self.client.scroll(builder).await.map_err(|e| {
+                    crate::Error::StorageError(format!("Qdrant scroll failed: {e}"))
+                })?;
+
+            for point in resp
+                .result
+                .into_iter()
+                .filter_map(|pt| as_point(pt.id, pt.payload))
+            {
+                seen += 1;
+                visit(point);
+            }
+
+            match resp.next_page_offset {
+                // Stopping at the cap with more to read is an INCOMPLETE scan:
+                // said as such, never a silently truncated "successful" restore.
+                Some(_) if seen >= max_points => {
+                    let reason = format!(
+                        "scroll_all hit KUMBUKUMBU_RAG_HYDRATE_MAX ({max_points}); scan truncated"
+                    );
+                    tracing::warn!(max = max_points, "Qdrant {reason}");
+                    return Ok(ScanOutcome {
+                        complete: false,
+                        reason: Some(reason),
+                    });
+                }
+                Some(o) => offset = Some(o),
+                None => break,
+            }
+        }
+        Ok(ScanOutcome {
+            complete: true,
+            reason: None,
+        })
+    }
+}
+
 #[async_trait]
 impl VectorStore for QdrantVectorStore {
     async fn upsert(
@@ -1019,67 +1160,61 @@ impl VectorStore for QdrantVectorStore {
         }
     }
 
-    async fn scroll_all(&self) -> crate::Result<ScrollAllResult> {
-        use qdrant_client::qdrant::point_id::PointIdOptions;
-        use qdrant_client::qdrant::ScrollPointsBuilder;
+    async fn get_points(&self, ids: &[u64]) -> crate::Result<Vec<Point>> {
+        use qdrant_client::qdrant::GetPointsBuilder;
 
-        // Safety cap so a pathologically large collection can't exhaust memory
-        // during restore. Tunable via env for large corpora.
-        let max_points: usize = std::env::var("KUMBUKUMBU_RAG_HYDRATE_MAX")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(1_000_000);
-
-        let mut out: Vec<Point> = Vec::new();
-        let mut offset: Option<qdrant_client::qdrant::PointId> = None;
-        loop {
-            let mut builder = ScrollPointsBuilder::new(&self.config.collection_name)
-                .limit(256)
-                .with_payload(true)
-                .with_vectors(false);
-            if let Some(o) = offset.clone() {
-                builder = builder.offset(o);
-            }
-            let resp =
-                self.client.scroll(builder).await.map_err(|e| {
-                    crate::Error::StorageError(format!("Qdrant scroll failed: {e}"))
-                })?;
-
-            for pt in resp.result {
-                let id = match pt.id.and_then(|p| p.point_id_options) {
-                    Some(PointIdOptions::Num(v)) => v,
-                    _ => continue,
-                };
-                let payload_json = serde_json::to_value(pt.payload).ok();
-                out.push(Point {
-                    id,
-                    vector: Vec::new(),
-                    payload: payload_json,
-                });
-            }
-
-            // Hitting the cap is an INCOMPLETE scan — surface it as such instead
-            // of returning a silently-truncated "successful" restore.
-            if out.len() >= max_points {
-                let reason = format!(
-                    "scroll_all hit KUMBUKUMBU_RAG_HYDRATE_MAX ({max_points}); scan truncated"
-                );
-                tracing::warn!(max = max_points, "Qdrant {reason}");
-                return Ok(ScrollAllResult {
-                    points: out,
-                    complete: false,
-                    reason: Some(reason),
-                });
-            }
-            match resp.next_page_offset {
-                Some(o) => offset = Some(o),
-                None => break,
-            }
+        // A manifest holds a whole document: a few per message, not a page of
+        // them in one, and all the messages at once.
+        let reads = ids.chunks(16).map(|some| {
+            let request = GetPointsBuilder::new(
+                &self.config.collection_name,
+                some.iter().map(|id| (*id).into()).collect::<Vec<_>>(),
+            )
+            .with_payload(true)
+            .with_vectors(false);
+            self.client.get_points(request)
+        });
+        let mut out = Vec::with_capacity(ids.len());
+        for response in futures_util::future::join_all(reads).await {
+            let response = response.map_err(|e| {
+                crate::Error::StorageError(format!("Qdrant get_points failed: {e}"))
+            })?;
+            out.extend(
+                response
+                    .result
+                    .into_iter()
+                    .filter_map(|pt| as_point(pt.id, pt.payload)),
+            );
         }
+        Ok(out)
+    }
+
+    async fn scan_fields(
+        &self,
+        fields: &[&str],
+        visit: &mut (dyn FnMut(Point) + Send),
+    ) -> crate::Result<ScanOutcome> {
+        use qdrant_client::qdrant::{
+            with_payload_selector::SelectorOptions, PayloadIncludeSelector,
+        };
+        let only = PayloadIncludeSelector {
+            fields: fields.iter().map(|f| f.to_string()).collect(),
+        };
+        self.scan(SelectorOptions::Include(only), visit).await
+    }
+
+    async fn scroll_all(&self) -> crate::Result<ScrollAllResult> {
+        use qdrant_client::qdrant::with_payload_selector::SelectorOptions;
+        let mut points = Vec::new();
+        let outcome = self
+            .scan(SelectorOptions::Enable(true), &mut |point| {
+                points.push(point)
+            })
+            .await?;
         Ok(ScrollAllResult {
-            points: out,
-            complete: true,
-            reason: None,
+            points,
+            complete: outcome.complete,
+            reason: outcome.reason,
         })
     }
 
@@ -1345,6 +1480,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_scan_visits_every_point_with_the_named_fields_only() {
+        let store = InMemoryVectorStore::new(2);
+        for id in 1..=3u64 {
+            let payload = serde_json::json!({"_kind": "chunk", "_text": "long", "n": id});
+            store
+                .upsert(id, vec![1.0, 0.0], Some(payload))
+                .await
+                .unwrap();
+        }
+        let mut seen = Vec::new();
+        let outcome = store
+            .scan_fields(&["_kind"], &mut |p| seen.push(p))
+            .await
+            .unwrap();
+        assert!(outcome.complete);
+        assert_eq!(seen.len(), 3);
+        assert!(seen
+            .iter()
+            .all(|p| p.payload == Some(serde_json::json!({"_kind": "chunk"}))));
+
+        let mut got = store.get_points(&[3, 9, 1]).await.unwrap();
+        got.sort_by_key(|p| p.id);
+        let ids: Vec<u64> = got.iter().map(|p| p.id).collect();
+        assert_eq!(ids, [1, 3]);
+        assert_eq!(got[0].payload.as_ref().unwrap()["_text"], "long");
+    }
+
+    #[tokio::test]
     async fn test_in_memory_health_and_scroll_roundtrip() {
         let store = InMemoryVectorStore::new(2);
         assert!(store.health().await.is_ok());
@@ -1449,6 +1612,21 @@ mod tests {
         drop(store);
         let store2 = QdrantVectorStore::new(cfg()).await.unwrap();
         assert!(store2.health().await.is_ok());
+
+        // Read whole by id; scanned without the text.
+        let got = store2.get_points(&[id, id ^ 1]).await.unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!((got[0].id, got[0].payload.as_ref()), (id, Some(&payload)));
+        let mut seen = Vec::new();
+        let outcome = store2
+            .scan_fields(&["_kind", "_doc_id"], &mut |p| seen.push(p))
+            .await
+            .unwrap();
+        assert!(outcome.complete);
+        assert_eq!(
+            seen[0].payload,
+            Some(serde_json::json!({"_kind": KIND_CHUNK, "_doc_id": "doc1"}))
+        );
 
         // Search reconstructs text from the durable payload after restart, and
         // the chunk-kind filter is honoured server-side.

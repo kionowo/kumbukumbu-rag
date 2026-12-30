@@ -83,9 +83,9 @@ pub use retrieval::{
     collection_manifest_point_id, content_version, manifest_point_id, mmr_rerank,
     mmr_rerank_from_matrix, scope_key, stable_point_id, text_checksum, BM25Index, CosineSimilarity,
     DistanceMetric, DotProduct, HybridSearch, HybridSearchConfig, InMemoryVectorStore, L2Distance,
-    MMRConfig, Point, QdrantVectorStore, QdrantVectorStoreConfig, ScopeFilter, ScoredResult,
-    ScrollAllResult, SimilaritySearch, VectorSearchConfig, VectorStore, KIND_CHUNK, KIND_COLMETA,
-    KIND_DOCMETA,
+    MMRConfig, Point, QdrantVectorStore, QdrantVectorStoreConfig, ScanOutcome, ScopeFilter,
+    ScoredResult, ScrollAllResult, SimilaritySearch, VectorSearchConfig, VectorStore, KIND_CHUNK,
+    KIND_COLMETA, KIND_DOCMETA,
 };
 
 pub use cache::{

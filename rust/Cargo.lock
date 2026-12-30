@@ -1600,6 +1600,7 @@ dependencies = [
  "async-trait",
  "blake3",
  "criterion 0.8.2",
+ "futures-util",
  "kumbukumbu-embeddings",
  "lazy_static",
  "lru",

@@ -34,8 +34,8 @@ pub use similarity::{ScoredResult, SimilaritySearch};
 pub use vectorstore::{
     collection_manifest_point_id, content_version, manifest_point_id, scope_key, scope_matches,
     stable_point_id, text_checksum, InMemoryVectorStore, Point, QdrantVectorStore,
-    QdrantVectorStoreConfig, ScopeFilter, ScrollAllResult, VectorStore, KIND_CHUNK, KIND_COLMETA,
-    KIND_DOCMETA,
+    QdrantVectorStoreConfig, ScanOutcome, ScopeFilter, ScrollAllResult, VectorStore, KIND_CHUNK,
+    KIND_COLMETA, KIND_DOCMETA,
 };
 
 /// Configuration for vector search operations

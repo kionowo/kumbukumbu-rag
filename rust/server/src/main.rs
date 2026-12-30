@@ -635,6 +635,158 @@ impl Default for Metrics {
 /// lock.
 type Backend = Arc<dyn kumbukumbu_rag_core::VectorStore>;
 
+/// A string field of a payload.
+fn pget<'a>(payload: &'a serde_json::Value, key: &str) -> Option<&'a str> {
+    payload.get(key).and_then(|v| v.as_str())
+}
+
+/// The caller's own metadata: every field this server did not add.
+fn user_meta(payload: &serde_json::Value) -> HashMap<String, serde_json::Value> {
+    payload
+        .as_object()
+        .map(|o| {
+            o.iter()
+                .filter(|(k, _)| !k.starts_with('_'))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The document a manifest holds; `None` when the point is not a manifest.
+fn document_from_manifest(payload: &serde_json::Value) -> Option<Document> {
+    if pget(payload, "_kind") != Some(KIND_DOCMETA) {
+        return None;
+    }
+    Some(Document {
+        id: pget(payload, "_doc_id")?.to_string(),
+        text: pget(payload, "_text").unwrap_or_default().to_string(),
+        metadata: user_meta(payload),
+        tenant_id: pget(payload, "_tenant_id")?.to_string(),
+        app_id: pget(payload, "_app_id")?.to_string(),
+        workspace_id: pget(payload, "_workspace_id").map(str::to_string),
+        domain: pget(payload, "_domain").map(str::to_string),
+        collection: pget(payload, "_collection").map(str::to_string),
+        version: pget(payload, "_version").map(str::to_string),
+        created_at: pget(payload, "_created_at").map(str::to_string),
+        updated_at: pget(payload, "_updated_at").map(str::to_string),
+    })
+}
+
+/// A chunk point met during a restore: what tells where it belongs.
+struct ChunkPt {
+    id: u64,
+    doc_key: String,
+    /// Whether `_kind` was PRESENT (absent ⇒ legacy point, pre-`_kind`).
+    has_kind: bool,
+    /// Current durable `_published` marker (absent ⇒ needs migration).
+    published: Option<bool>,
+}
+
+/// A chunk of a document that predates manifests, read whole to be migrated.
+struct LegacyChunk {
+    id: u64,
+    payload: serde_json::Value,
+}
+
+impl From<kumbukumbu_rag_core::Point> for LegacyChunk {
+    fn from(point: kumbukumbu_rag_core::Point) -> Self {
+        Self {
+            id: point.id,
+            payload: point.payload.unwrap_or_default(),
+        }
+    }
+}
+
+impl LegacyChunk {
+    fn number(&self, key: &str) -> Option<u64> {
+        self.payload.get(key).and_then(|v| v.as_u64())
+    }
+    fn text_of(&self, key: &str) -> Option<String> {
+        pget(&self.payload, key).map(str::to_string)
+    }
+}
+
+/// What the scan of a restore gathers, point by point. Manifests and
+/// collections go straight to the store.
+#[derive(Default)]
+struct Restored {
+    referenced_ids: std::collections::HashSet<u64>,
+    manifest_doc_keys: std::collections::HashSet<String>,
+    chunk_points: Vec<ChunkPt>,
+}
+
+impl Restored {
+    fn visit(&mut self, point: kumbukumbu_rag_core::Point, store: &mut VectorStore) {
+        let Some(payload) = point.payload.as_ref() else {
+            return;
+        };
+        let kind = pget(payload, "_kind");
+        // A document or a chunk names its document, a collection itself.
+        let named = if kind == Some(KIND_COLMETA) {
+            "_collection"
+        } else {
+            "_doc_id"
+        };
+        let (Some(tid), Some(aid), Some(name)) = (
+            pget(payload, "_tenant_id"),
+            pget(payload, "_app_id"),
+            pget(payload, named),
+        ) else {
+            return;
+        };
+        let workspace = pget(payload, "_workspace_id").map(str::to_string);
+        let key = kumbukumbu_rag_core::scope_key(tid, aid, workspace.as_deref(), name);
+        match kind {
+            // Manifests are authoritative.
+            Some(KIND_DOCMETA) => {
+                let chunk_ids: Vec<u64> = payload
+                    .get("_chunk_ids")
+                    .and_then(|v| v.as_array())
+                    .map(|a| a.iter().filter_map(parse_point_id).collect())
+                    .unwrap_or_default();
+                self.referenced_ids.extend(chunk_ids.iter().copied());
+                store.doc_to_vectors.insert(key.clone(), chunk_ids);
+                store.documents.insert(
+                    key.clone(),
+                    DocEntry {
+                        id: name.to_string(),
+                        tenant_id: tid.to_string(),
+                        app_id: aid.to_string(),
+                        workspace_id: workspace,
+                        collection: pget(payload, "_collection").map(str::to_string),
+                        created_at: pget(payload, "_created_at").map(str::to_string),
+                    },
+                );
+                self.manifest_doc_keys.insert(key);
+            }
+            Some(KIND_COLMETA) => {
+                store.collections.insert(
+                    key,
+                    Collection {
+                        name: name.to_string(),
+                        document_count: 0,
+                        created_at: pget(payload, "_created_at")
+                            .map(str::to_string)
+                            .unwrap_or_else(now_rfc3339),
+                        embedding_recipe: pget(payload, "_embedding_recipe").map(str::to_string),
+                        tenant_id: tid.to_string(),
+                        app_id: aid.to_string(),
+                        workspace_id: workspace,
+                    },
+                );
+            }
+            // A chunk point, or a legacy one missing `_kind`.
+            _ => self.chunk_points.push(ChunkPt {
+                id: point.id,
+                doc_key: key,
+                has_kind: kind.is_some(),
+                published: payload.get("_published").and_then(|v| v.as_bool()),
+            }),
+        }
+    }
+}
+
 /// Outcome of restart reconstruction ([`VectorStore::hydrate`]).
 #[derive(Debug, Clone)]
 #[allow(dead_code)] // `docs`/`chunks`/`orphans_pruned` are diagnostic (logged), not branched on
@@ -651,20 +803,41 @@ struct HydrationReport {
     orphans_pruned: usize,
 }
 
+/// What the server remembers of a document: what scoping, counting and paging
+/// need. Its text and metadata stay in the backend, in the document's manifest,
+/// and are read from there when somebody asks for the document. Kept here, the
+/// corpus of every tenant sat in this process, twice over.
+#[derive(Debug, Clone)]
+struct DocEntry {
+    id: String,
+    tenant_id: String,
+    app_id: String,
+    workspace_id: Option<String>,
+    collection: Option<String>,
+    created_at: Option<String>,
+}
+
+impl From<&Document> for DocEntry {
+    fn from(doc: &Document) -> Self {
+        Self {
+            id: doc.id.clone(),
+            tenant_id: doc.tenant_id.clone(),
+            app_id: doc.app_id.clone(),
+            workspace_id: doc.workspace_id.clone(),
+            collection: doc.collection.clone(),
+            created_at: doc.created_at.clone(),
+        }
+    }
+}
+
 struct VectorStore {
-    documents: HashMap<String, Document>,
+    documents: HashMap<String, DocEntry>,
     collections: HashMap<String, Collection>,
-    /// Raw chunk text keyed by numeric point-ID string. Durable text now lives
-    /// in the backend payload (`_text`); this map is a same-process convenience
-    /// / fallback and is rebuilt from the backend on restart (`hydrate`).
-    chunk_texts: HashMap<String, String>,
     /// Durable vector backend (see [`Backend`]).
     backend: Backend,
     /// Vector dimension of the active backend.
     dim: usize,
-    /// Mapping from numeric vector ID back to the scoped document key.
-    vector_id_to_key: HashMap<u64, String>,
-    /// Reverse mapping: scoped document key → ORDERED vector IDs belonging to
+    /// Scoped document key → ORDERED vector IDs belonging to
     /// the currently-published version of the document.
     doc_to_vectors: HashMap<String, Vec<u64>>,
     /// Orphaned backend point-ids whose GC delete previously FAILED. Retried on
@@ -693,10 +866,8 @@ impl VectorStore {
         Self {
             documents: HashMap::new(),
             collections: HashMap::new(),
-            chunk_texts: HashMap::new(),
             backend: new_backend(Box::new(kumbukumbu_rag_core::InMemoryVectorStore::new(dim))),
             dim,
-            vector_id_to_key: HashMap::new(),
             doc_to_vectors: HashMap::new(),
             pending_gc: Vec::new(),
             hydration_complete: true,
@@ -706,15 +877,13 @@ impl VectorStore {
 
 impl VectorStore {
     /// Build a store around a specific vector backend (e.g. Qdrant), keeping the
-    /// in-memory document/collection/chunk-text bookkeeping.
+    /// in-memory document/collection bookkeeping.
     fn with_backend(backend: Box<dyn kumbukumbu_rag_core::VectorStore>, dim: usize) -> Self {
         Self {
             documents: HashMap::new(),
             collections: HashMap::new(),
-            chunk_texts: HashMap::new(),
             backend: new_backend(backend),
             dim,
-            vector_id_to_key: HashMap::new(),
             doc_to_vectors: HashMap::new(),
             pending_gc: Vec::new(),
             hydration_complete: true,
@@ -731,14 +900,34 @@ impl VectorStore {
     /// legacy manifest-less docs are reconstructed best-effort; true orphans of a
     /// manifested doc are scheduled for GC.
     async fn hydrate(&mut self) -> HydrationReport {
-        let page = match self.backend.scroll_all().await {
+        // Everything the passes below read, and nothing a corpus is heavy with:
+        // no text, no user metadata.
+        const FIELDS: [&str; 10] = [
+            "_kind",
+            "_tenant_id",
+            "_app_id",
+            "_workspace_id",
+            "_doc_id",
+            "_chunk_ids",
+            "_collection",
+            "_created_at",
+            "_embedding_recipe",
+            "_published",
+        ];
+        // The backend is a handle of its own, so the scan can write to `self`.
+        let backend = self.backend.clone();
+        let mut restored = Restored::default();
+        let page = match backend
+            .scan_fields(&FIELDS, &mut |point| restored.visit(point, self))
+            .await
+        {
             Ok(p) => p,
             Err(e) => {
-                tracing::error!(error = %e, "vector backend scroll_all failed; restore INCOMPLETE");
+                tracing::error!(error = %e, "vector backend scan failed; restore INCOMPLETE");
                 self.hydration_complete = false;
                 return HydrationReport {
                     complete: false,
-                    reason: Some(format!("scroll_all failed: {e}")),
+                    reason: Some(format!("scan failed: {e}")),
                     docs: 0,
                     chunks: 0,
                     orphans_pruned: 0,
@@ -748,153 +937,12 @@ impl VectorStore {
         let complete = page.complete;
         let mut reason = page.reason.clone();
 
-        // A chunk/manifest points helper: pull the string payload field.
-        fn pget<'a>(payload: &'a serde_json::Value, k: &str) -> Option<&'a str> {
-            payload.get(k).and_then(|v| v.as_str())
-        }
-        fn user_meta(payload: &serde_json::Value) -> HashMap<String, serde_json::Value> {
-            payload
-                .as_object()
-                .map(|o| {
-                    o.iter()
-                        .filter(|(k, _)| !k.starts_with('_'))
-                        .map(|(k, v)| (k.clone(), v.clone()))
-                        .collect()
-                })
-                .unwrap_or_default()
-        }
-
-        // Per chunk point, everything the migration/reconciliation passes need.
-        struct ChunkPt {
-            id: u64,
-            doc_key: String,
-            text: Option<String>,
-            /// Whether `_kind` was PRESENT (absent ⇒ legacy point, pre-`_kind`).
-            has_kind: bool,
-            /// `_chunk_index` if present (legacy ordering metadata).
-            chunk_index: Option<u64>,
-            /// `_chunk_size` if present (legacy de-overlap metadata).
-            chunk_size: Option<u64>,
-            /// `_overlap` if present (legacy de-overlap metadata).
-            overlap: Option<u64>,
-            /// Authoritative full-document text (`_doc_text`) if a legacy build
-            /// stamped it — used DIRECTLY, never synthesized.
-            doc_text: Option<String>,
-            /// Stored document checksum (`_doc_checksum`, BLAKE3 hex) if present —
-            /// verified against a de-overlapped reconstruction before publishing.
-            doc_checksum: Option<String>,
-            /// Current durable `_published` marker (absent ⇒ needs migration).
-            published: Option<bool>,
-        }
-
-        let mut referenced_ids: std::collections::HashSet<u64> = std::collections::HashSet::new();
-        let mut manifest_doc_keys: std::collections::HashSet<String> =
-            std::collections::HashSet::new();
-        let mut chunk_points: Vec<ChunkPt> = Vec::new();
-        let mut chunk_count = 0usize;
-
-        // ── Pass 1: manifests are authoritative. ──
-        for p in &page.points {
-            let Some(payload) = p.payload.as_ref() else {
-                continue;
-            };
-            let kind_present = payload.get("_kind").and_then(|v| v.as_str()).is_some();
-            let kind = pget(payload, "_kind").unwrap_or(KIND_CHUNK);
-            match kind {
-                KIND_DOCMETA => {
-                    let (Some(tid), Some(aid), Some(doc_id)) = (
-                        pget(payload, "_tenant_id"),
-                        pget(payload, "_app_id"),
-                        pget(payload, "_doc_id"),
-                    ) else {
-                        continue;
-                    };
-                    let workspace = pget(payload, "_workspace_id").map(str::to_string);
-                    let doc_key =
-                        kumbukumbu_rag_core::scope_key(tid, aid, workspace.as_deref(), doc_id);
-                    let chunk_ids: Vec<u64> = payload
-                        .get("_chunk_ids")
-                        .and_then(|v| v.as_array())
-                        .map(|a| a.iter().filter_map(parse_point_id).collect())
-                        .unwrap_or_default();
-                    for cid in &chunk_ids {
-                        referenced_ids.insert(*cid);
-                        self.vector_id_to_key.insert(*cid, doc_key.clone());
-                    }
-                    self.doc_to_vectors.insert(doc_key.clone(), chunk_ids);
-                    self.documents.insert(
-                        doc_key.clone(),
-                        Document {
-                            id: doc_id.to_string(),
-                            text: pget(payload, "_text").unwrap_or_default().to_string(),
-                            metadata: user_meta(payload),
-                            tenant_id: tid.to_string(),
-                            app_id: aid.to_string(),
-                            workspace_id: workspace,
-                            domain: pget(payload, "_domain").map(str::to_string),
-                            collection: pget(payload, "_collection").map(str::to_string),
-                            version: pget(payload, "_version").map(str::to_string),
-                            created_at: pget(payload, "_created_at").map(str::to_string),
-                            updated_at: pget(payload, "_updated_at").map(str::to_string),
-                        },
-                    );
-                    manifest_doc_keys.insert(doc_key);
-                }
-                KIND_COLMETA => {
-                    let (Some(tid), Some(aid), Some(name)) = (
-                        pget(payload, "_tenant_id"),
-                        pget(payload, "_app_id"),
-                        pget(payload, "_collection"),
-                    ) else {
-                        continue;
-                    };
-                    let workspace = pget(payload, "_workspace_id").map(str::to_string);
-                    let col_key =
-                        kumbukumbu_rag_core::scope_key(tid, aid, workspace.as_deref(), name);
-                    self.collections.insert(
-                        col_key,
-                        Collection {
-                            name: name.to_string(),
-                            document_count: 0,
-                            created_at: pget(payload, "_created_at")
-                                .map(str::to_string)
-                                .unwrap_or_else(now_rfc3339),
-                            embedding_recipe: pget(payload, "_embedding_recipe")
-                                .map(str::to_string),
-                            tenant_id: tid.to_string(),
-                            app_id: aid.to_string(),
-                            workspace_id: workspace,
-                        },
-                    );
-                }
-                _ => {
-                    // chunk point (or legacy point missing _kind)
-                    let (Some(tid), Some(aid), Some(doc_id)) = (
-                        pget(payload, "_tenant_id"),
-                        pget(payload, "_app_id"),
-                        pget(payload, "_doc_id"),
-                    ) else {
-                        continue;
-                    };
-                    let workspace = pget(payload, "_workspace_id").map(str::to_string);
-                    let doc_key =
-                        kumbukumbu_rag_core::scope_key(tid, aid, workspace.as_deref(), doc_id);
-                    chunk_points.push(ChunkPt {
-                        id: p.id,
-                        doc_key,
-                        text: pget(payload, "_text").map(str::to_string),
-                        has_kind: kind_present,
-                        chunk_index: payload.get("_chunk_index").and_then(|v| v.as_u64()),
-                        chunk_size: payload.get("_chunk_size").and_then(|v| v.as_u64()),
-                        overlap: payload.get("_overlap").and_then(|v| v.as_u64()),
-                        doc_text: pget(payload, "_doc_text").map(str::to_string),
-                        doc_checksum: pget(payload, "_doc_checksum").map(str::to_string),
-                        published: payload.get("_published").and_then(|v| v.as_bool()),
-                    });
-                    chunk_count += 1;
-                }
-            }
-        }
+        let Restored {
+            referenced_ids,
+            manifest_doc_keys,
+            chunk_points,
+        } = restored;
+        let chunk_count = chunk_points.len();
 
         // ── Pass 2: classify chunk points. ──
         // Track whether any durable migration write is needed so hydration is
@@ -909,9 +957,6 @@ impl VectorStore {
         let mut legacy: HashMap<String, Vec<usize>> = HashMap::new();
 
         for (idx, c) in chunk_points.iter().enumerate() {
-            if let Some(t) = &c.text {
-                self.chunk_texts.insert(c.id.to_string(), t.clone());
-            }
             if referenced_ids.contains(&c.id) {
                 // Manifest is the source of truth for the published set: ensure
                 // the durable markers agree so search (which pins `_kind=chunk` +
@@ -924,7 +969,6 @@ impl VectorStore {
             if manifest_doc_keys.contains(&c.doc_key) {
                 // Doc has a manifest but this id isn't in it → old-version orphan.
                 orphans.push(c.id);
-                self.chunk_texts.remove(&c.id.to_string());
                 continue;
             }
             // Legacy doc without a manifest: migrated below.
@@ -955,29 +999,47 @@ impl VectorStore {
         let now = now_rfc3339();
         let mut migration_manifests: Vec<kumbukumbu_rag_core::Point> = Vec::new();
         let mut migration_backtag: Vec<u64> = Vec::new();
-        for (doc_key, mut idxs) in legacy {
+        for (doc_key, idxs) in legacy {
+            // Only these documents need their text now: read their points whole.
+            let ids: Vec<u64> = idxs.iter().map(|&i| chunk_points[i].id).collect();
+            let mut chunks: Vec<LegacyChunk> = match backend.get_points(&ids).await {
+                Ok(points) if points.len() == ids.len() => {
+                    points.into_iter().map(LegacyChunk::from).collect()
+                }
+                outcome => {
+                    migration_ok = false;
+                    let why = match outcome {
+                        Err(e) => e.to_string(),
+                        Ok(_) => "some of its points are gone".to_string(),
+                    };
+                    tracing::error!(doc = %doc_key, error = %why,
+                        "legacy migration: reading the document's points failed");
+                    reason.get_or_insert_with(|| {
+                        format!("legacy doc {doc_key} could not be read: {why}")
+                    });
+                    continue;
+                }
+            };
             // (1) Authoritative full text stamped on a chunk → use directly.
-            let authoritative = idxs.iter().find_map(|&i| chunk_points[i].doc_text.clone());
+            let authoritative = chunks.iter().find_map(|c| c.text_of("_doc_text"));
             let full_text: Option<String> = if let Some(t) = authoritative {
                 Some(t)
             } else {
                 // (2) Checksum-verified de-overlap reconstruction. Requires the
                 // COMPLETE ordering + overlap + text metadata on every chunk.
-                let all_idx = idxs.iter().all(|&i| chunk_points[i].chunk_index.is_some());
-                let all_size = idxs.iter().all(|&i| chunk_points[i].chunk_size.is_some());
-                let all_overlap = idxs.iter().all(|&i| chunk_points[i].overlap.is_some());
-                let all_text = idxs.iter().all(|&i| chunk_points[i].text.is_some());
-                let checksum = idxs
-                    .iter()
-                    .find_map(|&i| chunk_points[i].doc_checksum.clone());
-                if all_idx && all_size && all_overlap && all_text {
-                    idxs.sort_by_key(|&i| chunk_points[i].chunk_index.unwrap());
+                let ordered = chunks.iter().all(|c| {
+                    c.number("_chunk_index").is_some()
+                        && c.number("_chunk_size").is_some()
+                        && c.number("_overlap").is_some()
+                        && c.text_of("_text").is_some()
+                });
+                let checksum = chunks.iter().find_map(|c| c.text_of("_doc_checksum"));
+                if ordered {
+                    chunks.sort_by_key(|c| c.number("_chunk_index"));
                     // Overlap is uniform per chunker run; take it from any chunk.
-                    let overlap = chunk_points[idxs[0]].overlap.unwrap() as usize;
-                    let ordered_texts: Vec<String> = idxs
-                        .iter()
-                        .map(|&i| chunk_points[i].text.clone().unwrap())
-                        .collect();
+                    let overlap = chunks[0].number("_overlap").unwrap_or(0) as usize;
+                    let ordered_texts: Vec<String> =
+                        chunks.iter().filter_map(|c| c.text_of("_text")).collect();
                     let reconstructed = deoverlap_chunks(&ordered_texts, overlap);
                     match checksum {
                         Some(sum) if sum == kumbukumbu_rag_core::text_checksum(&reconstructed) => {
@@ -1004,22 +1066,14 @@ impl VectorStore {
 
             // Deterministic manifest ordering: by `_chunk_index` when present,
             // else by the stable point id.
-            if idxs.iter().all(|&i| chunk_points[i].chunk_index.is_some()) {
-                idxs.sort_by_key(|&i| chunk_points[i].chunk_index.unwrap());
+            if chunks.iter().all(|c| c.number("_chunk_index").is_some()) {
+                chunks.sort_by_key(|c| c.number("_chunk_index"));
             } else {
-                idxs.sort_by_key(|&i| chunk_points[i].id);
+                chunks.sort_by_key(|c| c.id);
             }
-            let ordered_ids: Vec<u64> = idxs.iter().map(|&i| chunk_points[i].id).collect();
+            let ordered_ids: Vec<u64> = chunks.iter().map(|c| c.id).collect();
             // Scope fields come from the first chunk's original payload.
-            let first_id = ordered_ids[0];
-            let Some(payload) = page
-                .points
-                .iter()
-                .find(|p| p.id == first_id)
-                .and_then(|p| p.payload.as_ref())
-            else {
-                continue;
-            };
+            let payload = &chunks[0].payload;
             let doc = Document {
                 id: pget(payload, "_doc_id").unwrap_or_default().to_string(),
                 text: text.clone(),
@@ -1037,11 +1091,8 @@ impl VectorStore {
             };
             migration_manifests.push(build_doc_manifest(&doc, &ordered_ids));
             migration_backtag.extend(ordered_ids.iter().copied());
-            for cid in &ordered_ids {
-                self.vector_id_to_key.insert(*cid, doc_key.clone());
-            }
             self.doc_to_vectors.insert(doc_key.clone(), ordered_ids);
-            self.documents.insert(doc_key, doc);
+            self.documents.insert(doc_key, DocEntry::from(&doc));
         }
 
         // Execute the durable reconciliation + migration writes. Any failure keeps
@@ -1175,12 +1226,7 @@ impl VectorStore {
     /// vector IDs that were associated with it, so the caller can delete them
     /// from the backend OUTSIDE the metadata lock. Does not touch the backend.
     fn take_vectors_for_doc(&mut self, doc_key: &str) -> Vec<u64> {
-        let vids = self.doc_to_vectors.remove(doc_key).unwrap_or_default();
-        for vid in &vids {
-            self.chunk_texts.remove(&vid.to_string());
-            self.vector_id_to_key.remove(vid);
-        }
-        vids
+        self.doc_to_vectors.remove(doc_key).unwrap_or_default()
     }
 }
 
@@ -2269,9 +2315,9 @@ async fn ingest_handler(
     let now = now_rfc3339();
     struct StagedChunk {
         vid: u64,
-        doc_scoped_key: String,
-        chunk_text: String,
-        point: kumbukumbu_rag_core::Point,
+        /// Its document in the request, and its chunk in `all_chunks`.
+        doc_idx: usize,
+        chunk: usize,
     }
     struct StagedDoc {
         doc_scoped_key: String,
@@ -2313,24 +2359,10 @@ async fn ingest_handler(
                 chunk_info.chunk_index,
             );
             chunk_ids.push(vid);
-            let payload = build_chunk_payload(
-                &doc_input.metadata,
-                &doc_input.id,
-                &scope,
-                &chunk_info.chunk_text,
-                &version,
-                &domain,
-                &collection,
-            );
             staged_chunks.push(StagedChunk {
                 vid,
-                doc_scoped_key: doc_scoped_key.clone(),
-                chunk_text: chunk_info.chunk_text.clone(),
-                point: kumbukumbu_rag_core::Point {
-                    id: vid,
-                    vector: embeddings[i].clone(),
-                    payload,
-                },
+                doc_idx,
+                chunk: i,
             });
         }
 
@@ -2413,11 +2445,55 @@ async fn ingest_handler(
     // stamped by build_chunk_payload). No metadata lock; bounded by the write
     // semaphore. On failure, delete ONLY the not-yet-published ids.
     {
-        let points: Vec<kumbukumbu_rag_core::Point> =
-            staged_chunks.iter().map(|c| c.point.clone()).collect();
-        if let Err(e) = sem_upsert(&state, &backend, points).await {
+        // A batch at a time, built as it is sent: a point holds its chunk's text,
+        // its vector and a copy of its document's metadata.
+        let mut vectors = embeddings.into_iter();
+        let mut written = 0usize;
+        let mut outcome = Ok(());
+        for batch in staged_chunks.chunks(batch_size) {
+            let points = batch
+                .iter()
+                .zip(vectors.by_ref())
+                .map(|(staged, vector)| {
+                    let input = &request.documents[staged.doc_idx];
+                    let doc = &staged_docs[staged.doc_idx].doc;
+                    kumbukumbu_rag_core::Point {
+                        id: staged.vid,
+                        vector,
+                        payload: build_chunk_payload(
+                            &input.metadata,
+                            &input.id,
+                            &scope,
+                            &all_chunks[staged.chunk].chunk_text,
+                            doc.version.as_deref().unwrap_or_default(),
+                            &doc.domain,
+                            &doc.collection,
+                        ),
+                    }
+                })
+                .collect();
+            written += batch.len();
+            outcome = sem_upsert(&state, &backend, points).await;
+            if outcome.is_err() {
+                break;
+            }
+        }
+        if let Err(e) = outcome {
             tracing::error!(error = %e, "ingest: new-version chunk upsert failed; previously-published version left intact");
             let _ = sem_delete(&state, &backend, disposable_on_failure.clone()).await;
+            // Unchanged text reuses its published ids, and staging just hid those.
+            let hidden: Vec<u64> = staged_chunks[..written]
+                .iter()
+                .map(|c| c.vid)
+                .filter(|vid| published_vids.contains(vid))
+                .collect();
+            let _ = sem_set_payload(
+                &state,
+                &backend,
+                hidden,
+                serde_json::json!({"_published": true}),
+            )
+            .await;
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(IngestResponse {
@@ -2543,7 +2619,7 @@ async fn ingest_handler(
             }
             let prev_doc = store
                 .documents
-                .insert(staged.doc_scoped_key.clone(), staged.doc.clone());
+                .insert(staged.doc_scoped_key.clone(), DocEntry::from(&staged.doc));
 
             let prev_col = prev_doc.as_ref().and_then(|d| d.collection.as_ref());
             let new_col = staged.collection.as_ref();
@@ -2564,14 +2640,6 @@ async fn ingest_handler(
             store
                 .doc_to_vectors
                 .insert(staged.doc_scoped_key.clone(), staged.chunk_ids.clone());
-        }
-        for staged in staged_chunks {
-            store
-                .chunk_texts
-                .insert(staged.vid.to_string(), staged.chunk_text);
-            store
-                .vector_id_to_key
-                .insert(staged.vid, staged.doc_scoped_key);
         }
         // A newly-published id must never also be treated as an orphan.
         orphans.retain(|v| !new_set.contains(v));
@@ -3058,31 +3126,50 @@ async fn list_documents_handler(
     State(state): State<AppState>,
     Extension(scope): Extension<TenantScope>,
     Query(q): Query<ListDocumentsQuery>,
-) -> (StatusCode, Json<ListDocumentsResponse>) {
-    let store = state.store.read().await;
+) -> Response {
     let limit = q.limit.unwrap_or(50);
     let offset = q.offset.unwrap_or(0);
 
-    let mut docs: Vec<Document> = store
-        .documents
-        .values()
-        .filter(|doc| {
-            let tenant_ok = doc.tenant_id == scope.tenant_id && doc.app_id == scope.app_id;
-            // Workspace scope: when caller pinned a workspace, only
-            // matching docs are visible.  Without a pin, return
-            // everything the tenant owns (legacy + cross-workspace).
-            let workspace_ok = match &scope.workspace_id {
-                Some(ws) => doc.workspace_id.as_deref() == Some(ws.as_str()),
-                None => true,
-            };
-            tenant_ok && workspace_ok
-        })
-        .cloned()
-        .collect();
-    docs.sort_by(|a, b| a.id.cmp(&b.id));
+    // Choose the page from what is in memory, then read only its documents,
+    // with no lock held.
+    let (backend, total, page) = {
+        let store = state.store.read().await;
+        let mut keys: Vec<(&str, &str)> = store
+            .documents
+            .iter()
+            .filter(|(_, doc)| {
+                let tenant_ok = doc.tenant_id == scope.tenant_id && doc.app_id == scope.app_id;
+                // Workspace scope: when caller pinned a workspace, only
+                // matching docs are visible.  Without a pin, return
+                // everything the tenant owns (legacy + cross-workspace).
+                let workspace_ok = match &scope.workspace_id {
+                    Some(ws) => doc.workspace_id.as_deref() == Some(ws.as_str()),
+                    None => true,
+                };
+                tenant_ok && workspace_ok
+            })
+            .map(|(key, doc)| (doc.id.as_str(), key.as_str()))
+            .collect();
+        // The key breaks ties: one id may live in two workspaces.
+        keys.sort_unstable();
+        let page: Vec<u64> = keys
+            .iter()
+            .skip(offset)
+            .take(limit)
+            .map(|(_, key)| kumbukumbu_rag_core::manifest_point_id(key))
+            .collect();
+        (store.backend.clone(), keys.len(), page)
+    };
 
-    let total = docs.len();
-    let documents = docs.into_iter().skip(offset).take(limit).collect();
+    let mut found: HashMap<u64, Document> = match backend.get_points(&page).await {
+        Ok(points) => points
+            .into_iter()
+            .filter_map(|p| Some((p.id, document_from_manifest(p.payload.as_ref()?)?)))
+            .collect(),
+        Err(e) => return backend_unreadable(e),
+    };
+    // One deleted since the page was chosen is simply not in it.
+    let documents = page.iter().filter_map(|id| found.remove(id)).collect();
 
     (
         StatusCode::OK,
@@ -3093,6 +3180,20 @@ async fn list_documents_handler(
             offset,
         }),
     )
+        .into_response()
+}
+
+/// The documents are in the backend: without it there is nothing to show, and
+/// "not found" would be a lie.
+fn backend_unreadable(e: kumbukumbu_rag_core::Error) -> Response {
+    tracing::error!(error = %e, "reading documents from the vector backend failed");
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(ErrorResponse {
+            error: "The documents cannot be read right now; retry".to_string(),
+        }),
+    )
+        .into_response()
 }
 
 async fn get_document_handler(
@@ -3100,33 +3201,39 @@ async fn get_document_handler(
     Extension(scope): Extension<TenantScope>,
     Path(id): Path<String>,
 ) -> Response {
-    let store = state.store.read().await;
-
-    match store.documents.get(&scoped_key(&scope, &id)) {
-        Some(doc) => {
-            // Workspace scope: when the caller pinned a workspace,
-            // refuse to surface docs tagged with a different (or
-            // missing) workspace.  Without a pin, return what's there.
-            if let Some(ws) = &scope.workspace_id {
-                if doc.workspace_id.as_deref() != Some(ws.as_str()) {
-                    return (
-                        StatusCode::NOT_FOUND,
-                        Json(ErrorResponse {
-                            error: "Document not found".to_string(),
-                        }),
-                    )
-                        .into_response();
-                }
-            }
-            (StatusCode::OK, Json(doc.clone())).into_response()
-        }
-        _ => (
+    let not_found = || {
+        (
             StatusCode::NOT_FOUND,
             Json(ErrorResponse {
                 error: "Document not found".to_string(),
             }),
         )
-            .into_response(),
+            .into_response()
+    };
+    let key = scoped_key(&scope, &id);
+    let backend = {
+        let store = state.store.read().await;
+        // Workspace scope: when the caller pinned a workspace, refuse to
+        // surface docs tagged with a different (or missing) workspace.
+        // Without a pin, return what's there.
+        let visible = store.documents.get(&key).is_some_and(|doc| {
+            scope.workspace_id.is_none() || doc.workspace_id == scope.workspace_id
+        });
+        if !visible {
+            return not_found();
+        }
+        store.backend.clone()
+    };
+    match backend
+        .get_points(&[kumbukumbu_rag_core::manifest_point_id(&key)])
+        .await
+    {
+        Ok(points) => points
+            .first()
+            .and_then(|p| document_from_manifest(p.payload.as_ref()?))
+            .map(|doc| (StatusCode::OK, Json(doc)).into_response())
+            .unwrap_or_else(not_found),
+        Err(e) => backend_unreadable(e),
     }
 }
 
@@ -3332,7 +3439,7 @@ async fn upsert_document_handler(
 
         let prev_doc = store
             .documents
-            .insert(doc_scoped_key.clone(), document.clone());
+            .insert(doc_scoped_key.clone(), DocEntry::from(&document));
 
         let prev_col = prev_doc.as_ref().and_then(|d| d.collection.as_ref());
         let new_col = input.collection.as_ref();
@@ -3347,10 +3454,6 @@ async fn upsert_document_handler(
             }
         }
 
-        store
-            .chunk_texts
-            .insert(vid.to_string(), input.text.clone());
-        store.vector_id_to_key.insert(vid, doc_scoped_key.clone());
         store.doc_to_vectors.insert(doc_scoped_key, vec![vid]);
         orphans.retain(|v| *v != vid);
         orphans
@@ -5308,7 +5411,7 @@ mod tests {
     //
     // When ``vector_store.upsert`` fails mid-request, the handler must leave
     // the in-memory store EXACTLY as it was before the request started:
-    // no new documents, no chunk_texts, no vector_id_to_key entries, no
+    // no new documents, no
     // doc_to_vectors entries, and the previously inserted vectors of the
     // same request must be deleted from the underlying vector store.
     // ========================================================================
@@ -5387,14 +5490,6 @@ mod tests {
             "documents must not be committed when a vector upsert fails"
         );
         assert!(
-            store.chunk_texts.is_empty(),
-            "chunk_texts must not be committed when a vector upsert fails"
-        );
-        assert!(
-            store.vector_id_to_key.is_empty(),
-            "vector_id_to_key must not be committed when a vector upsert fails"
-        );
-        assert!(
             store.doc_to_vectors.is_empty(),
             "doc_to_vectors must not be committed when a vector upsert fails"
         );
@@ -5424,14 +5519,6 @@ mod tests {
         assert!(
             store.documents.is_empty(),
             "documents must not be committed when upsert fails"
-        );
-        assert!(
-            store.chunk_texts.is_empty(),
-            "chunk_texts must not be committed when upsert fails"
-        );
-        assert!(
-            store.vector_id_to_key.is_empty(),
-            "vector_id_to_key must not be committed when upsert fails"
         );
         assert!(
             store.doc_to_vectors.is_empty(),
@@ -6100,6 +6187,9 @@ mod tests {
         inner: kumbukumbu_rag_core::InMemoryVectorStore,
         fail_upsert: AtomicBool,
         fail_delete: AtomicBool,
+        fail_read: AtomicBool,
+        /// Batches written before one fails; `usize::MAX` never does.
+        batches_left: AtomicUsize,
     }
     impl FlakyBackend {
         fn new() -> Self {
@@ -6107,6 +6197,8 @@ mod tests {
                 inner: kumbukumbu_rag_core::InMemoryVectorStore::new(BOW_DIMENSION),
                 fail_upsert: AtomicBool::new(false),
                 fail_delete: AtomicBool::new(false),
+                fail_read: AtomicBool::new(false),
+                batches_left: AtomicUsize::new(usize::MAX),
             }
         }
     }
@@ -6130,7 +6222,19 @@ mod tests {
             if self.fail_upsert.load(Ordering::Relaxed) {
                 return Err(kumbukumbu_rag_core::Error::from("injected upsert failure"));
             }
+            if self.batches_left.fetch_sub(1, Ordering::Relaxed) == 0 {
+                return Err(kumbukumbu_rag_core::Error::from("injected batch failure"));
+            }
             self.inner.upsert_batch(points).await
+        }
+        async fn get_points(
+            &self,
+            ids: &[u64],
+        ) -> kumbukumbu_rag_core::Result<Vec<kumbukumbu_rag_core::Point>> {
+            if self.fail_read.load(Ordering::Relaxed) {
+                return Err(kumbukumbu_rag_core::Error::from("injected read failure"));
+            }
+            self.inner.get_points(ids).await
         }
         async fn delete(&self, id: u64) -> kumbukumbu_rag_core::Result<()> {
             if self.fail_delete.load(Ordering::Relaxed) {
@@ -6411,10 +6515,8 @@ mod tests {
         VectorStore {
             documents: HashMap::new(),
             collections: HashMap::new(),
-            chunk_texts: HashMap::new(),
             backend,
             dim: BOW_DIMENSION,
-            vector_id_to_key: HashMap::new(),
             doc_to_vectors: HashMap::new(),
             pending_gc: Vec::new(),
             hydration_complete: true,
@@ -6673,6 +6775,95 @@ mod tests {
         )
         .await;
         assert_eq!(b["text"], "alpha one unique searchable");
+    }
+
+    /// The same text again reuses its published ids: staging them hides them, and
+    /// a batch that fails halfway must not leave the document unsearchable.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_reingest_that_fails_halfway_leaves_the_document_searchable() {
+        std::env::remove_var("KUMBUKUMBU_RAG_API_KEY");
+        std::env::set_var("KUMBUKUMBU_RAG_EMBED_BATCH_SIZE", "2");
+        let fb = Arc::new(FlakyBackend::new());
+        let app = build_router(state_from_store(vs_with_backend_arc(fb.clone())));
+        let words: Vec<String> = (0..40).map(|i| format!("word{i}")).collect();
+        let ingest = || {
+            json_request(
+                "POST",
+                "/ingest",
+                serde_json::json!({
+                    "documents": [{"id": "d", "text": words.join(" ")}],
+                    "chunk_size": 40, "overlap": 0
+                }),
+            )
+        };
+        let r = app.clone().oneshot(ingest()).await.unwrap();
+        assert_eq!(r.status(), StatusCode::CREATED);
+        let published = || async {
+            let all = fb.inner.scroll_all().await.unwrap();
+            all.points
+                .iter()
+                .filter(|p| p.payload.as_ref().unwrap()["_published"] == true)
+                .count()
+        };
+        let before = published().await;
+        assert!(before > 4, "several batches: {before}");
+
+        fb.batches_left.store(1, Ordering::Relaxed);
+        let r = app.clone().oneshot(ingest()).await.unwrap();
+        std::env::remove_var("KUMBUKUMBU_RAG_EMBED_BATCH_SIZE");
+        assert_eq!(r.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(published().await, before);
+    }
+
+    /// Text and metadata are read from the backend, for the page asked and no
+    /// more; a backend that does not answer is a 503, never "not found".
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn documents_are_read_from_the_backend() {
+        std::env::remove_var("KUMBUKUMBU_RAG_API_KEY");
+        let fb = Arc::new(FlakyBackend::new());
+        let app = build_router(state_from_store(vs_with_backend_arc(fb.clone())));
+        let docs: Vec<_> = (0..5)
+            .map(|i| {
+                serde_json::json!({
+                    "id": format!("d{i}"), "text": format!("text of {i}"),
+                    "metadata": {"n": i}, "collection": "c", "domain": "dom"
+                })
+            })
+            .collect();
+        let r = json_request("POST", "/ingest", serde_json::json!({"documents": docs}));
+        let r = app.clone().oneshot(r).await.unwrap();
+        assert_eq!(r.status(), StatusCode::CREATED);
+
+        let get = |uri: &'static str| app.clone().oneshot(get_request(uri));
+        let b = body_json(get("/documents/d3").await.unwrap().into_body()).await;
+        assert_eq!(b["text"], "text of 3");
+        assert_eq!(b["metadata"], serde_json::json!({"n": 3}));
+        assert_eq!(
+            (&b["collection"], &b["domain"]),
+            (&"c".into(), &"dom".into())
+        );
+        assert!(b["version"].is_string() && b["created_at"].is_string());
+
+        let r = get("/documents?limit=2&offset=1").await.unwrap();
+        let b = body_json(r.into_body()).await;
+        assert_eq!(b["total"], 5);
+        let page: Vec<_> = b["documents"].as_array().unwrap().iter().collect();
+        assert_eq!(page.len(), 2);
+        assert_eq!(
+            (&page[0]["id"], &page[1]["id"]),
+            (&"d1".into(), &"d2".into())
+        );
+        assert_eq!(page[1]["text"], "text of 2");
+
+        fb.fail_read.store(true, Ordering::Relaxed);
+        for uri in ["/documents/d3", "/documents"] {
+            let r = get(uri).await.unwrap();
+            assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE, "{uri}");
+        }
+        let r = get("/documents/nobody").await.unwrap();
+        assert_eq!(r.status(), StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]
