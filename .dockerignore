@@ -1,0 +1,7 @@
+.git
+.venv
+**/target
+**/__pycache__
+data
+models
+htmlcov

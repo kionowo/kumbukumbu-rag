@@ -1,0 +1,28 @@
+[package]
+name = "kumbukumbu-rag"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "High-performance RAG system with Rust core and Python bindings"
+repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[package.metadata.maturin]
+name = "kumbukumbu-rag"
+strip = true
+compatibility = "manylinux2014"
+
+[dependencies]
+kumbukumbu-rag-core = { path = "../core" }
+# abi3-py312: one wheel per platform, for CPython 3.12 and every later version.
+pyo3 = { version = "0.30", features = ["extension-module", "abi3-py312", "serde"] }
+pyo3-async-runtimes = { version = "0.30", features = ["tokio-runtime"] }
+tokio = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tracing = { workspace = true }

@@ -1,0 +1,248 @@
+name: Release
+
+# A `vX.Y.Z` tag runs the whole CI, builds the wheels, the source distribution
+# and the binaries, and attaches them to a GitHub release with the notes of
+# docs/RELEASE-NOTES-X.Y.Z.md. It does not touch PyPI.
+#
+# PyPI is a separate act: this workflow by hand, ON THE TAG. `dry_run`, the
+# default, checks what would be uploaded and uploads nothing.
+#   gh workflow run release.yml --ref vX.Y.Z -f dry_run=false
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Build and check the distributions, upload nothing
+        type: boolean
+        default: true
+
+# A half-finished publication cannot be run again: queue, never cancel.
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  version:
+    name: The tag is the version, with its notes
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: |
+          set -euo pipefail
+          version=$(python3 -c "import tomllib; print(tomllib.load(open('pyproject.toml','rb'))['project']['version'])")
+          crates=$(python3 -c "import tomllib; print(tomllib.load(open('rust/Cargo.toml','rb'))['workspace']['package']['version'])")
+          if [ "$version" != "$crates" ]; then
+            echo "::error::pyproject.toml says $version, rust/Cargo.toml $crates"; exit 1; fi
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+              echo "::error::the tag is $GITHUB_REF_NAME, the version $version"; exit 1; fi
+            if [ ! -f "docs/RELEASE-NOTES-$version.md" ]; then
+              echo "::error::docs/RELEASE-NOTES-$version.md is missing"; exit 1; fi
+          fi
+
+  checks:
+    name: CI
+    needs: version
+    uses: ./.github/workflows/ci.yml
+
+  wheels:
+    name: Wheel (${{ matrix.os }})
+    needs: checks
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64
+          - os: windows-latest
+            target: x64
+          - os: macos-latest
+            target: universal2-apple-darwin
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1
+        with:
+          command: build
+          target: ${{ matrix.target }}
+          manylinux: auto # PyPI refuses a wheel tagged for the runner's own Linux
+          args: --release --strip -i python3.12 --out dist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-wheel-${{ matrix.os }}
+          path: dist/*.whl
+          if-no-files-found: error
+
+  # One abi3 wheel per platform, installed as a user does, on every Python it
+  # promises.
+  wheel-tests:
+    name: Wheel on ${{ matrix.os }}, Python ${{ matrix.python }}
+    needs: wheels
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest, macos-15-intel]
+        python: ['3.12', '3.13', '3.14']
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          path: src
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist-wheel-${{ startsWith(matrix.os, 'macos') && 'macos-latest' || matrix.os }}
+          path: dist
+      - name: Install and test it
+        shell: bash
+        run: |
+          set -euo pipefail
+          ls dist/*-cp312-abi3-*.whl
+          python -m pip install dist/*.whl pytest pytest-asyncio
+          python -c "import kumbukumbu_rag as k; assert k.__rust_version__, 'no compiled extension'"
+          python -m pytest -q -c /dev/null --rootdir src/rust/python/tests src/rust/python/tests
+
+  sdist:
+    name: Source distribution
+    needs: checks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1
+        with:
+          command: sdist
+          args: --out dist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-sdist
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  binaries:
+    name: Binaries (${{ matrix.target }})
+    needs: checks
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # 22.04: a binary does not start on a glibc older than the one it was
+          # built against.
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+          - os: macos-latest
+            target: aarch64-apple-darwin
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
+      - name: Build, run, pack
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          cargo build --manifest-path rust/Cargo.toml --release --locked -p kumbukumbu-rag-cli -p kumbukumbu-rag-server
+          ext=; case "$TARGET" in *windows*) ext=.exe ;; esac
+          name="kumbukumbu-rag-$TARGET"
+          mkdir "$name"
+          cp "rust/target/release/kumbukumbu-rag$ext" "rust/target/release/kumbukumbu-rag-server$ext" LICENSE NOTICE README.md "$name/"
+          "$name/kumbukumbu-rag$ext" --version
+          tar czf "$name.tar.gz" "$name"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: binaries-${{ matrix.target }}
+          path: kumbukumbu-rag-*.tar.gz
+          if-no-files-found: error
+
+  release:
+    name: GitHub release
+    needs: [wheel-tests, sdist, binaries]
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # creates the release
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: '{dist,binaries}-*'
+          path: files
+          merge-multiple: true
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          (cd files && sha256sum -- * > SHA256SUMS)
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "kumbukumbu-rag ${GITHUB_REF_NAME#v}" \
+            --notes-file "docs/RELEASE-NOTES-${GITHUB_REF_NAME#v}.md" files/*
+
+  pypi-preflight:
+    name: PyPI preflight
+    needs: [wheel-tests, sdist]
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: dist-*
+          path: dist
+          merge-multiple: true
+      - run: |
+          set -euo pipefail
+          python -m pip install twine
+          twine check --strict dist/*
+          for platform in manylinux win_amd64 universal2; do
+            ls dist/*"$platform"*.whl > /dev/null || { echo "::error::no wheel for $platform"; exit 1; }
+          done
+
+  publish-pypi:
+    name: Publish to PyPI
+    needs: pypi-preflight
+    if: github.event_name == 'workflow_dispatch' && inputs.dry_run == false
+    runs-on: ubuntu-latest
+    # PyPI Trusted Publishing: the project trusts this repository and this file,
+    # and there is no token.
+    permissions:
+      id-token: write
+    steps:
+      - name: A real publish runs on a tag
+        if: github.ref_type != 'tag'
+        run: |
+          echo "::error::publish from the version's tag (--ref vX.Y.Z), not from $GITHUB_REF"
+          exit 1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: dist-*
+          path: dist
+          merge-multiple: true
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # release/v1
+        with:
+          packages-dir: dist/

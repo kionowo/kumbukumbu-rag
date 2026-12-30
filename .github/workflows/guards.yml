@@ -1,0 +1,48 @@
+name: Guards
+
+# The checks that read the repository rather than run the engine: they need no
+# Rust build and no git dependency, so they stay green while the Python
+# Tests workflow waits to be re-armed.
+#
+# Minutes: runs on demand - a manual run, [ci] in the commit message, or a pull
+# request labelled ci.
+on:
+  pull_request:
+    types:
+      - opened
+      - synchronize
+      - reopened
+      - labeled
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: guards-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  imports:
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && contains(github.event.head_commit.message, '[ci]')) || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci'))
+    name: The engine imports nothing of our products
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+
+      - name: Install pytest
+        # setuptools: the guard builds a dynamic-metadata fixture with it.
+        run: python -m pip install --upgrade pip pytest setuptools
+
+      # The test parses files and reads pyproject.toml; it imports nothing of
+      # the engine, so neither the suite's conftest nor its pytest settings
+      # (coverage of the built package) apply.
+      - name: Test
+        run: python -m pytest -q -p no:cacheprovider --noconftest -c /dev/null --rootdir . python/tests/unit/test_imports_nothing_of_our_products.py

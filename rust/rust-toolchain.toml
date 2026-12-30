@@ -1,0 +1,17 @@
+# The toolchain this workspace is built and checked with.
+#
+# A version, not `stable`, because the gate runs clippy with `-D warnings`:
+# every Rust release adds lints, so a floating channel turns somebody else's
+# release schedule into a red build on code nobody touched. That is exactly
+# what happened — a newer clippy began objecting to the `#[must_use]` that
+# `async_trait`'s macro expands to, seventeen times, in code that had not
+# changed. Upgrading the macro crate fixed those; pinning is what stops the
+# next one arriving unannounced.
+#
+# Raise it deliberately: bump the version, run
+# `cargo clippy --all --all-targets --all-features -- -D warnings`, fix what
+# the new release found, and commit the two together.
+[toolchain]
+channel = "1.99"
+targets = ["x86_64-pc-windows-gnu"]
+components = ["rustfmt", "clippy"]

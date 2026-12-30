@@ -1,0 +1,35 @@
+FROM python:3.12-slim
+
+# Set environment variables for build and Python
+ENV PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONPATH=/workspace/python/src \
+    PIP_NO_CACHE_DIR=1 \
+    PYO3_USE_ABI3_FORWARD_COMPATIBILITY=1
+
+# Install system dependencies required for building Rust bindings
+# gcc, g++ needed for C extensions and FFI
+# pkg-config, libssl-dev for OpenSSL/maturin
+# curl for health checks
+# build-essential covers cc, make, etc.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential \
+    curl \
+    gcc \
+    g++ \
+    git \
+    libssl-dev \
+    pkg-config \
+    && rm -rf /var/lib/apt/lists/*
+
+# Install Python build tools upfront
+RUN pip install --upgrade --quiet \
+    pip \
+    setuptools \
+    wheel \
+    maturin
+
+WORKDIR /workspace
+
+# Default command: keep container alive
+CMD ["sleep", "infinity"]

@@ -1,0 +1,104 @@
+{
+  "name": "Kumbukumbu RAG Rust Development",
+  "dockerComposeFile": "../docker-compose.test.yml",
+  "service": "rust-dev",
+  "workspaceFolder": "/workspace",
+  "customizations": {
+    "vscode": {
+      "extensions": [
+        "rust-lang.rust-analyzer",
+        "vadimcn.vscode-lldb",
+        "tamasfe.even-better-toml",
+        "serayuzgur.crates",
+        "ms-vscode-remote.remote-containers"
+      ],
+      "settings": {
+        "rust-analyzer.checkOnSave.command": "clippy",
+        "rust-analyzer.checkOnSave.extraArgs": [
+          "--all-targets",
+          "--all-features"
+        ],
+        "[rust]": {
+          "editor.formatOnSave": true,
+          "editor.defaultFormatter": "rust-lang.rust-analyzer"
+        }
+      },
+      "tasks": {
+        "version": "2.0.0",
+        "tasks": [
+          {
+            "label": "cargo watch - check (chunking)",
+            "type": "shell",
+            "command": "cargo watch -p kumbukumbu-rag-core -x check",
+            "problemMatcher": "$rustc",
+            "isBackground": true,
+            "presentation": {
+              "reveal": "always",
+              "panel": "new"
+            }
+          },
+          {
+            "label": "cargo watch - test (chunking)",
+            "type": "shell",
+            "command": "cargo watch -p kumbukumbu-rag-core -x test",
+            "problemMatcher": "$rustc",
+            "isBackground": true,
+            "presentation": {
+              "reveal": "always",
+              "panel": "new"
+            }
+          },
+          {
+            "label": "cargo watch - run server",
+            "type": "shell",
+            "command": "cargo watch -x 'run -p kumbukumbu-rag-server'",
+            "problemMatcher": "$rustc",
+            "isBackground": true,
+            "presentation": {
+              "reveal": "always",
+              "panel": "new"
+            }
+          },
+          {
+            "label": "cargo check (all)",
+            "type": "shell",
+            "command": "cargo check --workspace --all-targets --all-features",
+            "problemMatcher": "$rustc"
+          },
+          {
+            "label": "cargo test (all)",
+            "type": "shell",
+            "command": "cargo test --lib --all --verbose",
+            "problemMatcher": "$rustc"
+          },
+          {
+            "label": "cargo build (all)",
+            "type": "shell",
+            "command": "cargo build --workspace --all-targets",
+            "problemMatcher": "$rustc"
+          }
+        ]
+      }
+    }
+  },
+  "features": {
+    "ghcr.io/devcontainers/features/git:1": {}
+  },
+  "postCreateCommand": "cargo check --workspace --all-targets --all-features && cargo test --lib --all --no-run",
+  "remoteUser": "root",
+  "forwardPorts": [8000, 8080, 6333],
+  "portsAttributes": {
+    "8000": {
+      "label": "RAG Server",
+      "onAutoForward": "notify"
+    },
+    "8080": {
+      "label": "CLI Interface",
+      "onAutoForward": "notify"
+    },
+    "6333": {
+      "label": "Qdrant Vector DB",
+      "onAutoForward": "silent"
+    }
+  }
+}

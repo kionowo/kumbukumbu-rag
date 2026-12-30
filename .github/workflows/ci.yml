@@ -1,0 +1,39 @@
+name: CI Integration
+
+# On demand: started by hand, or by the release workflow.
+on:
+  workflow_dispatch:
+  workflow_call:
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+# The two suites, run as they are defined — not copies of them. The copies
+# drifted: both still ran `maturin develop` outside a virtualenv after the
+# real workflows had moved on, so this one failed for its own reasons.
+permissions:
+  contents: read
+
+jobs:
+  python-tests:
+    name: Python
+    uses: ./.github/workflows/python-tests.yml
+
+  rust-tests:
+    name: Rust
+    uses: ./.github/workflows/rust-tests.yml
+
+  ci-passed:
+    name: CI Passed
+    needs: [python-tests, rust-tests]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check all required jobs passed
+        run: |
+          if [[ "${{ needs.python-tests.result }}" != "success" || \
+                "${{ needs.rust-tests.result }}" != "success" ]]; then
+            echo "One or more required jobs failed"
+            exit 1
+          fi
+          echo "All CI checks passed!"

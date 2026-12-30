@@ -1,0 +1,8 @@
+[build]
+rustflags = ["-D", "warnings"]
+
+[alias]
+c = "check"
+t = "test"
+r = "run"
+br = "build --release"

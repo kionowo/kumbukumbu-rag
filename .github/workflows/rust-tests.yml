@@ -1,0 +1,120 @@
+name: Rust Tests
+
+# On demand: started by hand, or by the release workflow.
+# `workflow_call`: ci.yml runs this one rather than a copy of it.
+on:
+  workflow_dispatch:
+  workflow_call:
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Rust Tests
+    runs-on: ubuntu-latest
+    env:
+      # Debug information filled the runner's disk, and the linker died of it.
+      CARGO_PROFILE_DEV_DEBUG: 0
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
+        with:
+          components: clippy, rustfmt
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: rust
+
+      - name: Check formatting
+        working-directory: rust
+        # The four packages by name, not `--all`. `cargo fmt --all` reaches
+        # path dependencies, so with the sibling checked out it was checking
+        # `kumbukumbu-embeddings` — another repository, with its own history —
+        # and reporting its formatting as this build's failure. `cargo test`
+        # and `cargo clippy` take `--all` to mean workspace members only, so
+        # they are left alone.
+        run: |
+          cargo fmt -p kumbukumbu-rag-core -p kumbukumbu-rag \
+                    -p kumbukumbu-rag-cli -p kumbukumbu-rag-server -- --check
+
+      - name: Run unit tests
+        working-directory: rust
+        run: cargo test --lib --all --verbose
+
+      - name: Run integration tests
+        working-directory: rust
+        run: cargo test --all --all-features
+
+      - name: Run benchmarks
+        working-directory: rust
+        run: cargo bench -p kumbukumbu-rag-core --bench vector_search_bench
+
+      - name: Run clippy
+        working-directory: rust
+        run: cargo clippy --all --all-targets --all-features -- -D warnings
+
+      - name: Upload benchmark results
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: rust-benchmark-results-${{ github.sha }}
+          path: rust/target/criterion
+          retention-days: 30
+
+  audit:
+    name: Security advisories
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
+
+      - uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2.91.10
+        with:
+          tool: cargo-audit
+
+      # --deny warnings: an unmaintained, yanked or unsound crate fails too.
+      # What is accepted is in rust/.cargo/audit.toml, with its reason.
+      - working-directory: rust
+        run: cargo audit --deny warnings
+
+  coverage:
+    name: Code Coverage (Rust)
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: rust
+
+      - name: Install cargo-tarpaulin
+        uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2.91.10
+        with:
+          tool: cargo-tarpaulin
+
+      - name: Generate coverage
+        working-directory: rust
+        # The PyO3 crate is left out. Its test binary links fine under a
+        # plain `cargo test` — the unit-test step above builds it — but not
+        # under tarpaulin's instrumentation, which fails with a page of
+        # `undefined symbol: _Py_NoneStruct`. There is little to measure there
+        # in any case: that crate is a binding layer, exercised from Python.
+        run: cargo tarpaulin --out Xml --all --exclude kumbukumbu-rag --timeout 300
+
+      - name: Upload coverage to Codecov
+        uses: codecov/codecov-action@84b928902c8a96b3233d9019a0c1384c2a593d32 # v7.2.0
+        with:
+          files: ./rust/cobertura.xml
+          flags: rust
+          name: rust-coverage
