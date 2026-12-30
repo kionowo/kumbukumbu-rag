@@ -429,6 +429,10 @@ when a document is opened or listed. The server keeps only identifiers: its
 memory follows the number of documents, not their size, and a restart reads no text.
 While Qdrant does not answer, `/documents` answers `503`.
 
+Server and Qdrant may both sleep when idle: the server sends Qdrant nothing
+between requests, and a request or a start that finds it asleep waits up to 15
+seconds for it.
+
 **Embeddings**
 
 | Variable | Required | Description |

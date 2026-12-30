@@ -9,7 +9,7 @@ use qdrant_client::qdrant::{
     SearchPointsBuilder, VectorParamsBuilder,
 };
 use qdrant_client::Payload as QdrantPayload;
-use qdrant_client::Qdrant;
+use qdrant_client::{Qdrant, QdrantError};
 
 /// A vector point: stable numeric ID, embedding, and optional durable payload.
 ///
@@ -734,6 +734,48 @@ pub struct QdrantVectorStore {
     config: QdrantVectorStoreConfig,
 }
 
+/// How long to wait before each new attempt at a Qdrant that does not answer.
+/// It wakes in a few seconds: asked every second, up to 15.
+const QDRANT_WAKE_DELAYS_MS: [u64; 16] = [
+    250, 750, 1_000, 1_000, 1_000, 1_000, 1_000, 1_000, 1_000, 1_000, 1_000, 1_000, 1_000, 1_000,
+    1_000, 1_000,
+];
+
+/// Run `request` again while Qdrant cannot be reached: it may be asleep, and a
+/// platform starts it on the first connection, which it refuses meanwhile. Every
+/// request made here can be repeated: points are written, marked and deleted by
+/// id. Any other failure is returned at once.
+async fn awake<T, F>(request: impl Fn() -> F) -> Result<T, QdrantError>
+where
+    F: std::future::Future<Output = Result<T, QdrantError>>,
+{
+    for delay in QDRANT_WAKE_DELAYS_MS {
+        match request().await {
+            Err(e) if unreachable(&e) => {
+                tracing::debug!(error = %e, "Qdrant does not answer; waiting for it");
+                tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+            }
+            outcome => return outcome,
+        }
+    }
+    request().await
+}
+
+/// The client says "Internal" when it could not connect at all, gRPC
+/// "Unavailable" (14) when an open connection turned out to be dead, and
+/// "Cancelled" (1) or "transport error" when one was accepted and dropped by
+/// whatever stands in front of a server still starting.
+fn unreachable(error: &QdrantError) -> bool {
+    match error {
+        QdrantError::ResponseError { status } => {
+            matches!(status.code() as i32, 1 | 14)
+                || status.message().starts_with("Failed to connect")
+                || status.message() == "transport error"
+        }
+        _ => false,
+    }
+}
+
 impl QdrantVectorStore {
     /// The version the Qdrant server reports (its health check).
     pub async fn server_version(&self) -> crate::Result<String> {
@@ -758,6 +800,10 @@ impl QdrantVectorStore {
             .and_then(|v| v.parse().ok())
             .unwrap_or(30_000);
         builder = builder.timeout(std::time::Duration::from_millis(timeout_ms));
+        // Pings only while a request is open. The client's default sends one
+        // every 10 seconds for ever, and a platform that puts idle services to
+        // sleep then never sees this one idle, nor Qdrant.
+        builder.set_keep_alive_while_idle(false);
 
         let client = builder.build().map_err(|e| {
             crate::Error::StorageError(format!("Failed to build Qdrant client: {e}"))
@@ -776,7 +822,7 @@ impl QdrantVectorStore {
         };
 
         // Create collection if it does not exist yet
-        let collections = client.list_collections().await.map_err(|e| {
+        let collections = awake(|| client.list_collections()).await.map_err(|e| {
             crate::Error::StorageError(format!("Qdrant list_collections failed: {e}"))
         })?;
 
@@ -786,16 +832,17 @@ impl QdrantVectorStore {
             .any(|c| c.name == config.collection_name);
 
         if !exists {
-            client
-                .create_collection(
+            awake(|| {
+                client.create_collection(
                     CreateCollectionBuilder::new(&config.collection_name).vectors_config(
                         VectorParamsBuilder::new(config.dimension as u64, distance),
                     ),
                 )
-                .await
-                .map_err(|e| {
-                    crate::Error::StorageError(format!("Qdrant create_collection failed: {e}"))
-                })?;
+            })
+            .await
+            .map_err(|e| {
+                crate::Error::StorageError(format!("Qdrant create_collection failed: {e}"))
+            })?;
         }
 
         Ok(Self { client, config })
@@ -854,10 +901,9 @@ impl QdrantVectorStore {
             }
         }
 
-        let response =
-            self.client.search_points(search).await.map_err(|e| {
-                crate::Error::StorageError(format!("Qdrant search_points failed: {e}"))
-            })?;
+        let response = awake(|| self.client.search_points(search.clone()))
+            .await
+            .map_err(|e| crate::Error::StorageError(format!("Qdrant search_points failed: {e}")))?;
 
         let mut results = Vec::new();
         for point in response.result {
@@ -935,10 +981,9 @@ impl QdrantVectorStore {
             if let Some(o) = offset.clone() {
                 builder = builder.offset(o);
             }
-            let resp =
-                self.client.scroll(builder).await.map_err(|e| {
-                    crate::Error::StorageError(format!("Qdrant scroll failed: {e}"))
-                })?;
+            let resp = awake(|| self.client.scroll(builder.clone()))
+                .await
+                .map_err(|e| crate::Error::StorageError(format!("Qdrant scroll failed: {e}")))?;
 
             for point in resp
                 .result
@@ -1001,8 +1046,7 @@ impl VectorStore for QdrantVectorStore {
         // set_payload (or a search) can observe it — the publish protocol depends
         // on this ordering.
         let request = UpsertPointsBuilder::new(&self.config.collection_name, points).wait(true);
-        self.client
-            .upsert_points(request)
+        awake(|| self.client.upsert_points(request.clone()))
             .await
             .map_err(|e| crate::Error::StorageError(format!("Qdrant upsert_points failed: {e}")))?;
 
@@ -1019,8 +1063,7 @@ impl VectorStore for QdrantVectorStore {
         let request = DeletePointsBuilder::new(&self.config.collection_name)
             .points(points_list)
             .wait(true);
-        self.client
-            .delete_points(request)
+        awake(|| self.client.delete_points(request.clone()))
             .await
             .map_err(|e| crate::Error::StorageError(format!("Qdrant delete_points failed: {e}")))?;
 
@@ -1041,9 +1084,11 @@ impl VectorStore for QdrantVectorStore {
         let request = DeletePointsBuilder::new(&self.config.collection_name)
             .points(qfilter)
             .wait(true);
-        self.client.delete_points(request).await.map_err(|e| {
-            crate::Error::StorageError(format!("Qdrant delete_by_filter failed: {e}"))
-        })?;
+        awake(|| self.client.delete_points(request.clone()))
+            .await
+            .map_err(|e| {
+                crate::Error::StorageError(format!("Qdrant delete_by_filter failed: {e}"))
+            })?;
         Ok(())
     }
 
@@ -1063,8 +1108,7 @@ impl VectorStore for QdrantVectorStore {
         let request = SetPayloadPointsBuilder::new(&self.config.collection_name, qpayload)
             .points_selector(selector)
             .wait(true);
-        self.client
-            .set_payload(request)
+        awake(|| self.client.set_payload(request.clone()))
             .await
             .map_err(|e| crate::Error::StorageError(format!("Qdrant set_payload failed: {e}")))?;
         Ok(())
@@ -1117,9 +1161,11 @@ impl VectorStore for QdrantVectorStore {
 
         use qdrant_client::qdrant::UpsertPointsBuilder;
         let request = UpsertPointsBuilder::new(&self.config.collection_name, structs).wait(true);
-        self.client.upsert_points(request).await.map_err(|e| {
-            crate::Error::StorageError(format!("Qdrant upsert_points (batch) failed: {e}"))
-        })?;
+        awake(|| self.client.upsert_points(request.clone()))
+            .await
+            .map_err(|e| {
+                crate::Error::StorageError(format!("Qdrant upsert_points (batch) failed: {e}"))
+            })?;
         Ok(())
     }
 
@@ -1135,9 +1181,11 @@ impl VectorStore for QdrantVectorStore {
         let request = DeletePointsBuilder::new(&self.config.collection_name)
             .points(points_list)
             .wait(true);
-        self.client.delete_points(request).await.map_err(|e| {
-            crate::Error::StorageError(format!("Qdrant delete_points (batch) failed: {e}"))
-        })?;
+        awake(|| self.client.delete_points(request.clone()))
+            .await
+            .map_err(|e| {
+                crate::Error::StorageError(format!("Qdrant delete_points (batch) failed: {e}"))
+            })?;
         Ok(())
     }
 
@@ -1172,7 +1220,7 @@ impl VectorStore for QdrantVectorStore {
             )
             .with_payload(true)
             .with_vectors(false);
-            self.client.get_points(request)
+            awake(move || self.client.get_points(request.clone()))
         });
         let mut out = Vec::with_capacity(ids.len());
         for response in futures_util::future::join_all(reads).await {
@@ -1219,9 +1267,7 @@ impl VectorStore for QdrantVectorStore {
     }
 
     async fn count(&self) -> crate::Result<u64> {
-        let info = self
-            .client
-            .collection_info(&self.config.collection_name)
+        let info = awake(|| self.client.collection_info(&self.config.collection_name))
             .await
             .map_err(|e| {
                 crate::Error::StorageError(format!("Qdrant collection_info failed: {e}"))
@@ -1232,8 +1278,7 @@ impl VectorStore for QdrantVectorStore {
 
     async fn clear(&self) -> crate::Result<()> {
         // Delete and recreate the collection for a clean slate
-        self.client
-            .delete_collection(&self.config.collection_name)
+        awake(|| self.client.delete_collection(&self.config.collection_name))
             .await
             .map_err(|e| {
                 crate::Error::StorageError(format!("Qdrant delete_collection failed: {e}"))
@@ -1273,6 +1318,55 @@ impl VectorStore for QdrantVectorStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Qdrant asleep: nothing listens, then it does. The client's own error is
+    /// used, so a change of its wording fails here.
+    #[tokio::test]
+    async fn a_request_waits_for_a_qdrant_that_is_waking() {
+        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", free.local_addr().unwrap());
+        drop(free);
+        let client = Qdrant::from_url(&url)
+            .skip_compatibility_check()
+            .build()
+            .unwrap();
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let answer = awake(|| async {
+            if calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 2 {
+                client.list_collections().await.map(|_| "listed")
+            } else {
+                Ok("awake")
+            }
+        })
+        .await;
+        assert_eq!(answer.unwrap(), "awake");
+        assert_eq!(calls.into_inner(), 3);
+    }
+
+    #[tokio::test]
+    async fn a_connection_dropped_at_once_is_waited_for_too() {
+        let front = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", front.local_addr().unwrap());
+        tokio::spawn(async move { while front.accept().await.is_ok() {} });
+        let client = Qdrant::from_url(&url)
+            .skip_compatibility_check()
+            .build()
+            .unwrap();
+        let error = client.list_collections().await.unwrap_err();
+        assert!(unreachable(&error), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_refusal_is_not_waited_for() {
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let answer: Result<(), _> = awake(|| async {
+            calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Err(QdrantError::ConversionError("no".to_string()))
+        })
+        .await;
+        assert!(answer.is_err());
+        assert_eq!(calls.into_inner(), 1);
+    }
 
     #[test]
     fn the_client_version_said_is_the_one_compiled_in() {
