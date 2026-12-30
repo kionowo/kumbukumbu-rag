@@ -4474,6 +4474,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial]
     async fn admin_tenant_reset_clears_every_app_and_only_that_tenant() {
         std::env::remove_var("KUMBUKUMBU_RAG_API_KEY");
         std::env::set_var("KUMBUKUMBU_RAG_ALLOW_INSECURE", "true");
@@ -5066,6 +5067,7 @@ mod tests {
     /// appear, because hydration derives entries from the documents. Cleaning
     /// up meant deleting document by document.
     #[tokio::test]
+    #[serial_test::serial]
     async fn ingest_registers_the_collection_it_names() {
         std::env::remove_var("KUMBUKUMBU_RAG_API_KEY");
         std::env::set_var("KUMBUKUMBU_RAG_ALLOW_INSECURE", "true");
@@ -5683,6 +5685,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn ingest_rejects_empty() {
         assert!(matches!(
             validate_ingest(&_ingest_req(vec![], 256, 50)),
@@ -5691,6 +5694,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn ingest_rejects_overlap_ge_chunk_size() {
         let r = _ingest_req(vec![_doc("d", "hi")], 100, 100);
         assert!(matches!(
@@ -5700,6 +5704,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn ingest_accepts_valid_request() {
         let r = _ingest_req(vec![_doc("a", "hello world")], 256, 50);
         assert!(validate_ingest(&r).is_none());
@@ -5731,6 +5736,7 @@ mod tests {
 
     /// 146 KB made the server hold 1.2 GB: the chunks were counted once made.
     #[test]
+    #[serial_test::serial]
     fn ingest_rejects_an_overlap_that_multiplies_the_text() {
         let r = _ingest_req(vec![_doc("a", &"a".repeat(150_000))], 8192, 8191);
         assert!(matches!(
@@ -5748,6 +5754,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn ingest_accepts_the_largest_ordinary_request() {
         let docs = (0..10).map(|i| _doc(&i.to_string(), &"a".repeat(1_000_000)));
         let mut r = _ingest_req(docs.collect(), 256, 50);
@@ -5893,6 +5900,7 @@ mod tests {
 
     /// Each chunk holds a copy: 100 KB of metadata on 50 000 chunks is 5 GB.
     #[test]
+    #[serial_test::serial]
     fn ingest_rejects_metadata_that_the_chunks_multiply() {
         let refused = |r: &IngestRequest| {
             let (code, message) = validate_ingest(r).expect("refused");
@@ -8305,6 +8313,7 @@ mod tests {
     // each other rather than against the code.
 
     #[test]
+    #[serial_test::serial]
     fn a_switch_reads_the_spellings_a_deployment_actually_writes() {
         let var = "KUMBUKUMBU_RAG_TEST_SWITCH_SPELLINGS";
 
@@ -8333,6 +8342,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn the_refusal_quotes_what_was_written_not_what_it_was_folded_to() {
         // An operator who wrote `Enabled` has to see `Enabled` in the message,
         // or the refusal is about a value they never typed.
