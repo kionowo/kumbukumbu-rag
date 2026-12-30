@@ -1,5 +1,6 @@
 use axum::{
-    extract::{Extension, Json, Path, Query, Request, State},
+    body::{Body, Bytes},
+    extract::{DefaultBodyLimit, Extension, FromRequest, Json, Path, Query, Request, State},
     http::StatusCode,
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -156,6 +157,22 @@ fn max_chunk_count() -> usize {
 fn max_chunked_bytes() -> usize {
     env_usize("KUMBUKUMBU_RAG_MAX_CHUNKED_BYTES", 50_000_000)
 }
+fn max_metadata_bytes() -> usize {
+    env_usize("KUMBUKUMBU_RAG_MAX_METADATA_BYTES", 2_000_000)
+}
+fn max_copied_metadata_bytes() -> usize {
+    env_usize("KUMBUKUMBU_RAG_MAX_COPIED_METADATA_BYTES", 200_000_000)
+}
+/// The largest body the ingest routes read. JSON may write a character in up to
+/// three times its bytes (`\u00e9` for `é`), so a request whose text is within
+/// `max_aggregate_bytes` fits however its client escapes it. Never under the 2 MB
+/// that the other routes accept.
+fn max_ingest_body_bytes() -> usize {
+    max_aggregate_bytes()
+        .saturating_mul(3)
+        .saturating_add(max_metadata_bytes())
+        .max(2_097_152)
+}
 fn max_chunk_size_limit() -> usize {
     env_usize("KUMBUKUMBU_RAG_MAX_CHUNK_SIZE", 8192)
 }
@@ -175,6 +192,88 @@ fn chunking_cost(text: &str, chunk_size: usize, overlap: usize) -> (usize, usize
     // Each character is in that many chunks at most.
     let copies = chunk_size.div_ceil(step).min(chunks);
     (chunks, text.len().saturating_mul(copies))
+}
+
+/// The memory a JSON value takes, near enough to compare with a limit. Its text
+/// does not tell: `[0]` is three bytes to write and more than sixty to hold.
+fn json_memory(value: &serde_json::Value) -> usize {
+    use serde_json::Value;
+    std::mem::size_of::<Value>()
+        + match value {
+            Value::String(s) => s.len(),
+            Value::Array(items) => 16 + items.iter().map(json_memory).sum::<usize>(),
+            Value::Object(fields) => 16 + fields.iter().map(field_memory).sum::<usize>(),
+            _ => 0,
+        }
+}
+fn field_memory((key, value): (&String, &serde_json::Value)) -> usize {
+    std::mem::size_of::<String>() + key.len() + json_memory(value)
+}
+
+/// An ingest request, its metadata weighed before it is parsed. The body limit
+/// leaves room for the text; metadata of that size, once parsed, would take many
+/// times as much memory.
+struct IngestBody(IngestRequest);
+
+#[derive(Deserialize)]
+struct IngestOutline {
+    documents: Vec<DocumentOutline>,
+}
+#[derive(Deserialize)]
+struct DocumentOutline {
+    // Required here as in `DocumentInput`, so that a list of empty objects stops
+    // at the first one.
+    #[serde(rename = "id")]
+    _id: serde::de::IgnoredAny,
+    #[serde(rename = "text")]
+    _text: serde::de::IgnoredAny,
+    #[serde(default)]
+    metadata: Option<Box<serde_json::value::RawValue>>,
+}
+
+impl<S: Send + Sync> FromRequest<S> for IngestBody {
+    type Rejection = Response;
+
+    async fn from_request(request: Request, state: &S) -> Result<Self, Response> {
+        let (parts, body) = request.into_parts();
+        let bytes = Bytes::from_request(Request::from_parts(parts.clone(), body), state)
+            .await
+            .map_err(IntoResponse::into_response)?;
+        let Json(outline) =
+            Json::<IngestOutline>::from_bytes(&bytes).map_err(IntoResponse::into_response)?;
+        let metadata: usize = outline
+            .documents
+            .iter()
+            .filter_map(|d| d.metadata.as_ref())
+            .map(|m| m.get().len())
+            .sum();
+        drop(outline);
+        if metadata > max_metadata_bytes() {
+            let message = format!(
+                "metadata size {} exceeds {} bytes",
+                metadata,
+                max_metadata_bytes()
+            );
+            return Err(ingest_refused(StatusCode::PAYLOAD_TOO_LARGE, message).into_response());
+        }
+        let request = Request::from_parts(parts, Body::from(bytes));
+        let Json(request) = Json::from_request(request, state)
+            .await
+            .map_err(IntoResponse::into_response)?;
+        Ok(Self(request))
+    }
+}
+
+fn ingest_refused(code: StatusCode, message: String) -> (StatusCode, Json<IngestResponse>) {
+    (
+        code,
+        Json(IngestResponse {
+            success: false,
+            message,
+            documents_processed: 0,
+            chunks_created: 0,
+        }),
+    )
 }
 
 /// Validate an ingest request against the limits. Returns the HTTP status +
@@ -236,11 +335,20 @@ fn validate_ingest(request: &IngestRequest) -> Option<(StatusCode, String)> {
     }
     // The caller chooses the overlap, so a small text can ask for gigabytes of
     // chunks. Counted before any is made.
-    let (mut chunks, mut chunked) = (0usize, 0usize);
+    let (mut chunks, mut chunked, mut copied) = (0usize, 0usize, 0usize);
     for d in &request.documents {
         let (n, bytes) = chunking_cost(&d.text, request.chunk_size, request.overlap);
         chunks = chunks.saturating_add(n);
         chunked = chunked.saturating_add(bytes);
+        // Every chunk carries its document's metadata and labels.
+        let labels = [
+            d.domain.as_ref().or(request.domain.as_ref()),
+            d.collection.as_ref().or(request.collection.as_ref()),
+        ];
+        let carried = d.id.len()
+            + labels.into_iter().flatten().map(String::len).sum::<usize>()
+            + d.metadata.iter().map(field_memory).sum::<usize>();
+        copied = copied.saturating_add(carried.saturating_mul(n));
     }
     if chunks > max_chunk_count() {
         return Some((
@@ -258,6 +366,18 @@ fn validate_ingest(request: &IngestRequest) -> Option<(StatusCode, String)> {
                 request.overlap,
                 chunked,
                 max_chunked_bytes()
+            ),
+        ));
+    }
+    if copied > max_copied_metadata_bytes() {
+        return Some((
+            StatusCode::PAYLOAD_TOO_LARGE,
+            format!(
+                "metadata copied to {} chunks would take about {} bytes > {}; \
+                 shorten the metadata or raise chunk_size",
+                chunks,
+                copied,
+                max_copied_metadata_bytes()
             ),
         ));
     }
@@ -1834,10 +1954,15 @@ fn build_router(state: AppState) -> Router {
         .route("/metrics", get(metrics_handler))
         .route("/info", get(info_handler));
 
+    let ingest_limit = DefaultBodyLimit::max(max_ingest_body_bytes());
+
     // Protected routes (require API key when KUMBUKUMBU_RAG_API_KEY is set, plus tenant scoping)
     let protected_routes = Router::new()
-        .route("/ingest", post(ingest_handler))
-        .route("/ingest/batch", post(ingest_batch_handler))
+        .route("/ingest", post(ingest_handler).layer(ingest_limit))
+        .route(
+            "/ingest/batch",
+            post(ingest_batch_handler).layer(ingest_limit),
+        )
         .route("/search", post(search_handler))
         .route("/search/{collection}", post(search_collection_handler))
         .route("/documents", get(list_documents_handler))
@@ -2082,20 +2207,12 @@ async fn info_handler() -> Json<InfoResponse> {
 async fn ingest_handler(
     State(state): State<AppState>,
     Extension(scope): Extension<TenantScope>,
-    Json(request): Json<IngestRequest>,
+    IngestBody(request): IngestBody,
 ) -> (StatusCode, Json<IngestResponse>) {
     // Reject oversized / malformed requests BEFORE any expensive chunking or
     // embedding (413 too-large / 422 invalid).
     if let Some((code, message)) = validate_ingest(&request) {
-        return (
-            code,
-            Json(IngestResponse {
-                success: false,
-                message,
-                documents_processed: 0,
-                chunks_created: 0,
-            }),
-        );
+        return ingest_refused(code, message);
     }
 
     let docs_count = request.documents.len();
@@ -2496,10 +2613,10 @@ async fn ingest_handler(
 async fn ingest_batch_handler(
     State(state): State<AppState>,
     Extension(scope): Extension<TenantScope>,
-    Json(request): Json<IngestRequest>,
+    IngestBody(request): IngestBody,
 ) -> (StatusCode, Json<IngestResponse>) {
     // Same as single ingest for simplicity
-    ingest_handler(State(state), Extension(scope), Json(request)).await
+    ingest_handler(State(state), Extension(scope), IngestBody(request)).await
 }
 
 // ============================================================================
@@ -5633,7 +5750,12 @@ mod tests {
     #[test]
     fn ingest_accepts_the_largest_ordinary_request() {
         let docs = (0..10).map(|i| _doc(&i.to_string(), &"a".repeat(1_000_000)));
-        let r = _ingest_req(docs.collect(), 256, 50);
+        let mut r = _ingest_req(docs.collect(), 256, 50);
+        for d in &mut r.documents {
+            for i in 0..20 {
+                d.metadata.insert(format!("field_{i}"), "a value".into());
+            }
+        }
         assert_eq!(validate_ingest(&r), None);
     }
 
@@ -5660,6 +5782,132 @@ mod tests {
                 }
             }
         }
+    }
+
+    fn _ingest_http(body: String) -> axum::http::Request<Body> {
+        axum::http::Request::post("/ingest")
+            .header("content-type", "application/json")
+            .body(Body::from(body))
+            .unwrap()
+    }
+    fn _ingest_json(docs: usize, text: &str, metadata: &str) -> String {
+        let docs: Vec<String> = (0..docs)
+            .map(|i| format!(r#"{{"id":"{i}","text":"{text}","metadata":{metadata}}}"#))
+            .collect();
+        format!(
+            r#"{{"documents":[{}],"chunk_size":8192,"overlap":0}}"#,
+            docs.join(",")
+        )
+    }
+
+    /// The server stopped at 2 MB, its library's default, under the documented 10.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn ingest_takes_the_documented_10_mb_and_no_more() {
+        std::env::remove_var("KUMBUKUMBU_RAG_API_KEY");
+        std::env::set_var("KUMBUKUMBU_RAG_ALLOW_INSECURE", "true");
+        let app = test_app();
+        // As plain text, then with every character escaped: a 30 MB body.
+        for text in ["a".repeat(1_000_000), r"\u00e9".repeat(500_000)] {
+            let req = _ingest_http(_ingest_json(10, &text, "{}"));
+            let resp = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::CREATED);
+        }
+        let req = _ingest_http(_ingest_json(11, &"a".repeat(1_000_000), "{}"));
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        let body = body_json(resp.into_body()).await;
+        assert!(body["message"].as_str().unwrap().contains("aggregate"));
+        // Over what the route reads at all.
+        let req = _ingest_http(" ".repeat(max_ingest_body_bytes() + 1));
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        std::env::remove_var("KUMBUKUMBU_RAG_ALLOW_INSECURE");
+    }
+
+    /// The other routes have no use for a large body.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn search_still_stops_at_2_mb() {
+        std::env::remove_var("KUMBUKUMBU_RAG_API_KEY");
+        std::env::set_var("KUMBUKUMBU_RAG_ALLOW_INSECURE", "true");
+        let mut req = _ingest_http(" ".repeat(2_100_000));
+        *req.uri_mut() = "/search".parse().unwrap();
+        let resp = test_app().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        std::env::remove_var("KUMBUKUMBU_RAG_ALLOW_INSECURE");
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn ingest_weighs_metadata_before_parsing_it() {
+        std::env::remove_var("KUMBUKUMBU_RAG_API_KEY");
+        std::env::set_var("KUMBUKUMBU_RAG_ALLOW_INSECURE", "true");
+        let metadata = format!(r#"{{"m":[{}0]}}"#, "[0],".repeat(300_000));
+        let req = _ingest_http(_ingest_json(2, "hello", &metadata));
+        let resp = test_app().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        let body = body_json(resp.into_body()).await;
+        assert!(body["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("metadata size"));
+        std::env::remove_var("KUMBUKUMBU_RAG_ALLOW_INSECURE");
+    }
+
+    /// The two readings must refuse a malformed body as the single one did.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn ingest_answers_a_malformed_body_as_before() {
+        std::env::remove_var("KUMBUKUMBU_RAG_API_KEY");
+        std::env::set_var("KUMBUKUMBU_RAG_ALLOW_INSECURE", "true");
+        let app = test_app();
+        for (body, code) in [
+            ("{", StatusCode::BAD_REQUEST),
+            (
+                r#"{"documents":[{"id":"a"}]}"#,
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+            (
+                r#"{"documents":[{"id":1,"text":"a"}]}"#,
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+            (
+                r#"{"documents":[{"id":"a","text":"a","metadata":null}]}"#,
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(_ingest_http(body.into()))
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), code, "{body}");
+        }
+        let mut req = _ingest_http(_ingest_json(1, "a", "{}"));
+        req.headers_mut().remove("content-type");
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        std::env::remove_var("KUMBUKUMBU_RAG_ALLOW_INSECURE");
+    }
+
+    /// Each chunk holds a copy: 100 KB of metadata on 50 000 chunks is 5 GB.
+    #[test]
+    fn ingest_rejects_metadata_that_the_chunks_multiply() {
+        let refused = |r: &IngestRequest| {
+            let (code, message) = validate_ingest(r).expect("refused");
+            assert_eq!(code, StatusCode::PAYLOAD_TOO_LARGE);
+            assert!(message.contains("shorten the metadata"), "{message}");
+        };
+        let mut r = _ingest_req(vec![_doc("a", &"a".repeat(50_000))], 1, 0);
+        assert_eq!(validate_ingest(&r), None);
+        r.documents[0]
+            .metadata
+            .insert("m".into(), "a".repeat(100_000).into());
+        refused(&r);
+        r.documents[0].metadata.clear();
+        r.domain = Some("a".repeat(100_000));
+        refused(&r);
     }
 
     #[test]
