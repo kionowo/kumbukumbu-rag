@@ -464,6 +464,7 @@ request is refused before the expensive work starts
 | `KUMBUKUMBU_RAG_MAX_DOC_BYTES` | No | Bytes per document (default `1000000`). Over it → `413`. |
 | `KUMBUKUMBU_RAG_MAX_AGGREGATE_BYTES` | No | Bytes across the whole request (default `10000000`). Over it → `413`. |
 | `KUMBUKUMBU_RAG_MAX_CHUNKS` | No | Chunks one request may produce (default `100000`). |
+| `KUMBUKUMBU_RAG_MAX_CHUNKED_BYTES` | No | Bytes those chunks may hold together (default `50000000`). Overlap repeats the text, so a small document with a large overlap can reach it. Over it → `413`. |
 | `KUMBUKUMBU_RAG_MAX_CHUNK_SIZE` | No | Largest `chunk_size` a request may ask for (default `8192`). |
 | `KUMBUKUMBU_RAG_EMBED_BATCH_SIZE` | No | Chunks embedded per batch (default `256`; values below `1` are raised to `1`). |
 | `KUMBUKUMBU_RAG_MAX_CONCURRENT_WRITES` | No | Concurrent backend writes — upsert, delete, manifest (default `32`; raised to `1` if lower). Searches take no permit, so reads are never blocked by this. |

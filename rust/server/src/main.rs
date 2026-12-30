@@ -153,11 +153,28 @@ fn max_aggregate_bytes() -> usize {
 fn max_chunk_count() -> usize {
     env_usize("KUMBUKUMBU_RAG_MAX_CHUNKS", 100_000)
 }
+fn max_chunked_bytes() -> usize {
+    env_usize("KUMBUKUMBU_RAG_MAX_CHUNKED_BYTES", 50_000_000)
+}
 fn max_chunk_size_limit() -> usize {
     env_usize("KUMBUKUMBU_RAG_MAX_CHUNK_SIZE", 8192)
 }
 fn embed_batch_size() -> usize {
     env_usize("KUMBUKUMBU_RAG_EMBED_BATCH_SIZE", 256).max(1)
+}
+
+/// What `chunk_text` makes of `text`, without making it: the number of chunks,
+/// and at most how many bytes they hold together. Overlap repeats the text: at
+/// one character of step, a chunk size of 8192 copies it 8192 times.
+fn chunking_cost(text: &str, chunk_size: usize, overlap: usize) -> (usize, usize) {
+    let step = chunk_size.saturating_sub(overlap);
+    if step == 0 {
+        return (1, text.len());
+    }
+    let chunks = text.chars().count().div_ceil(step);
+    // Each character is in that many chunks at most.
+    let copies = chunk_size.div_ceil(step).min(chunks);
+    (chunks, text.len().saturating_mul(copies))
 }
 
 /// Validate an ingest request against the limits. Returns the HTTP status +
@@ -214,6 +231,33 @@ fn validate_ingest(request: &IngestRequest) -> Option<(StatusCode, String)> {
                 "aggregate size {} exceeds {} bytes",
                 aggregate,
                 max_aggregate_bytes()
+            ),
+        ));
+    }
+    // The caller chooses the overlap, so a small text can ask for gigabytes of
+    // chunks. Counted before any is made.
+    let (mut chunks, mut chunked) = (0usize, 0usize);
+    for d in &request.documents {
+        let (n, bytes) = chunking_cost(&d.text, request.chunk_size, request.overlap);
+        chunks = chunks.saturating_add(n);
+        chunked = chunked.saturating_add(bytes);
+    }
+    if chunks > max_chunk_count() {
+        return Some((
+            StatusCode::PAYLOAD_TOO_LARGE,
+            format!("too many chunks: {} > {}", chunks, max_chunk_count()),
+        ));
+    }
+    if chunked > max_chunked_bytes() {
+        return Some((
+            StatusCode::PAYLOAD_TOO_LARGE,
+            format!(
+                "chunks of {} with an overlap of {} would hold up to {} bytes > {}; \
+                 lower the overlap",
+                request.chunk_size,
+                request.overlap,
+                chunked,
+                max_chunked_bytes()
             ),
         ));
     }
@@ -2073,19 +2117,6 @@ async fn ingest_handler(
                 chunk_index,
                 chunk_text: chunk,
             });
-        }
-        // Bound the chunk count as we go, so a pathological chunking can't blow
-        // up memory before the aggregate-byte limit would have caught it.
-        if all_chunks.len() > max_chunk_count() {
-            return (
-                StatusCode::PAYLOAD_TOO_LARGE,
-                Json(IngestResponse {
-                    success: false,
-                    message: format!("too many chunks (> {})", max_chunk_count()),
-                    documents_processed: 0,
-                    chunks_created: 0,
-                }),
-            );
         }
     }
 
@@ -5579,6 +5610,56 @@ mod tests {
         let v = validate_ingest(&r);
         std::env::remove_var("KUMBUKUMBU_RAG_MAX_DOC_BYTES");
         assert!(matches!(v, Some((StatusCode::PAYLOAD_TOO_LARGE, _))));
+    }
+
+    /// 146 KB made the server hold 1.2 GB: the chunks were counted once made.
+    #[test]
+    fn ingest_rejects_an_overlap_that_multiplies_the_text() {
+        let r = _ingest_req(vec![_doc("a", &"a".repeat(150_000))], 8192, 8191);
+        assert!(matches!(
+            validate_ingest(&r),
+            Some((StatusCode::PAYLOAD_TOO_LARGE, _))
+        ));
+        // Under the number of chunks allowed, but 480 MB of them.
+        let r = _ingest_req(vec![_doc("a", &"a".repeat(60_000))], 8192, 8191);
+        let (code, message) = validate_ingest(&r).expect("refused");
+        assert_eq!(code, StatusCode::PAYLOAD_TOO_LARGE);
+        assert!(message.contains("lower the overlap"), "{message}");
+        // Spread over many documents, it is the same request.
+        let docs = (0..100).map(|i| _doc(&i.to_string(), &"a".repeat(1_000)));
+        assert!(validate_ingest(&_ingest_req(docs.collect(), 1000, 999)).is_some());
+    }
+
+    #[test]
+    fn ingest_accepts_the_largest_ordinary_request() {
+        let docs = (0..10).map(|i| _doc(&i.to_string(), &"a".repeat(1_000_000)));
+        let r = _ingest_req(docs.collect(), 256, 50);
+        assert_eq!(validate_ingest(&r), None);
+    }
+
+    /// The estimate refuses requests, so it must never be under the truth.
+    #[test]
+    fn chunking_cost_bounds_what_chunk_text_makes() {
+        for text in [
+            "",
+            "a",
+            "hello world",
+            "é日本語🙂 mixed",
+            &"ab ".repeat(200),
+        ] {
+            for size in [1, 2, 3, 7, 64, 256, 8192] {
+                for overlap in [0, 1, size / 2, size - 1] {
+                    if overlap >= size {
+                        continue;
+                    }
+                    let made = chunk_text(text, size, overlap);
+                    let (count, bytes) = chunking_cost(text, size, overlap);
+                    assert_eq!(count, made.len(), "{text:?} {size} {overlap}");
+                    let real: usize = made.iter().map(String::len).sum();
+                    assert!(real <= bytes, "{text:?} {size} {overlap}: {real} > {bytes}");
+                }
+            }
+        }
     }
 
     #[test]
