@@ -15,7 +15,7 @@ readme = "README.md"
 [dependencies]
 # Pinned: raise `rev` deliberately. To build against a local copy, override it
 # outside this repository, in a `.cargo/config.toml` of a parent directory.
-kumbukumbu-embeddings = { git = "https://github.com/kionowo/kumbukumbu-embeddings", rev = "e0f0ead", version = "0.1.0" }
+kumbukumbu-embeddings = { git = "https://github.com/kionowo/kumbukumbu-embeddings", rev = "e0f0ead", version = "0.1.1" }
 tokio = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
