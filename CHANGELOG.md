@@ -33,8 +33,68 @@ Search:
   keeps the scores the results came with.
 - A search that fails says why, in `error`.
 
+Python package:
+
+- **A document ingested again left its previous text in search**, with the
+  in-memory store, which is the default. It is replaced, as with Qdrant.
+- **The answer cache could give a tenant another tenant's answers**: with
+  `cache_batch`, or when a `:` in one tenant's or application's name made two scopes
+  one. Its files are now the tenant's own and readable by their owner only, and
+  clearing a cache clears that tenant's alone.
+- **An answer is dropped when its corpus changes.** `RAGPipeline` gave the text of a
+  replaced or deleted document for up to a day.
+- An ingest that fails or is cancelled leaves the version in place whole. Ingesting
+  the same text again removed a part of it when that failed. Half of the new
+  version is no longer left beside it.
+- **Weaviate works**, with the v4 client. The adapter was written for the v3 one,
+  and never gave a result back.
+- Pinecone: replacing a document removes the old one on a serverless index, and
+  metadata may hold nested values. `pinecone_environment` is no longer asked for.
+- `metric="euclidean"` works in memory, and gives the nearest first on every store.
+- `RAGPipeline` gives the model whole passages (`max_doc_chars`, 4000), not their
+  first 150 characters.
+- New: `RAGService.delete`, `RAGService.close`; extras `qdrant`, `weaviate`, `neo4j`.
+- An emptied document leaves search. An embedding service that answers nothing is
+  an error; the document was left out without a word.
+- In memory, filters are applied before the best `k` are taken, whatever the size
+  of the store.
+- The semantic cache takes an `embedder`, and tells two questions apart by their
+  numbers and negations. Without one it never matched anything.
+- `init_domain_folders` refuses a domain that is not a folder name: with `force`, it
+  could delete any directory.
+- Neo4j: `scope` keeps a tenant to its own nodes; labels are quoted.
+- API keys are left out of `repr`.
+
+Chunking, in the core and the Python package (the server cuts by itself, and is
+not concerned):
+
+- **A chunk is the text as it was written.** The sentence, semantic and hierarchical
+  strategies dropped punctuation: "3.14" became "3 14". Ingest again to
+  repair what was stored.
+- The hierarchical one lost a sentence longer than `max_chunk_size`.
+- The fixed one stopped on an accented letter when there was an overlap.
+- No chunk exceeds `max_chunk_size`, and sizes are characters, not bytes.
+
+Command line:
+
+- **`search` finds what answers.** Its vectors were for demonstration, and any query
+  found any document. It uses the server's embedding settings, or matches
+  words without a model, and says so.
+- `ingest` applies `--chunk-size` and `--overlap`, and replaces a file ingested
+  again. A file that is not text no longer loses the others.
+
+Rust core:
+
+- Redis cache: an entry set without a TTL ends with the default one in memory too;
+  one read from Redis is not kept longer than there; a TTL under a second is
+  accepted; a wildcard in the prefix means itself when clearing.
+- Qdrant with the `l2` metric gives the nearest first.
+- An infinite value in a vector no longer stops a search.
+
 Also:
 
+- The benchmark script comparing Rust and Python chunking is gone: it measured
+  nothing and printed figures written in it.
 - Server and CLI report the version they were built with.
 - Server: without `KUMBUKUMBU_RAG_EMBEDDING_MODEL_PATH`, only `./models/embedding`
   is tried. A directory beside the checkout no longer is.

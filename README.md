@@ -33,10 +33,9 @@ Kumbukumbu RAG is a Retrieval-Augmented Generation system with a **Rust core** (
                         │
 ┌───────────────────────▼─────────────────────────────────┐
 │               Python Application Layer                  │
-│  RAGService  ·  Streaming  ·  Context Enrichment        │
-│  Graph Retriever  ·  Entity Extraction                  │
-│  Hierarchical Retrieval  ·  Knowledge Graph             │
-│  Domain VectorStore  ·  Config                          │
+│  RAGService  ·  RAGPipeline  ·  Answer cache            │
+│  Graph Retriever  ·  Knowledge Graph                    │
+│  Streaming  ·  Context compression                      │
 └───────────────────────┬─────────────────────────────────┘
                         │ PyO3 bindings (automatic fallback)
 ┌───────────────────────▼─────────────────────────────────┐
@@ -61,12 +60,21 @@ Kumbukumbu RAG is a Retrieval-Augmented Generation system with a **Rust core** (
 
 ## Quick Start
 
+### Install
+
+```bash
+pip install kumbukumbu-rag                      # Python 3.12, 3.13, 3.14
+pip install "kumbukumbu-rag[qdrant]"            # or pinecone, weaviate, neo4j
+```
+
+The command line and the server are in each
+[release](https://github.com/kionowo/kumbukumbu-rag/releases), for Linux, macOS
+and Windows; the Rust core is
+[`kumbukumbu-rag-core`](https://crates.io/crates/kumbukumbu-rag-core).
+
 ### Install from source
 
-Not published yet: there is no PyPI package and no release with pre-built
-binaries. Build it from a clone. It needs Python 3.12, 3.13 or
-3.14, and a Rust toolchain.
-Cargo fetches [`kumbukumbu-embeddings`](https://github.com/kionowo/kumbukumbu-embeddings)
+It needs Python 3.12, 3.13 or 3.14, and a Rust toolchain. Cargo fetches [`kumbukumbu-embeddings`](https://github.com/kionowo/kumbukumbu-embeddings)
 from its public repository by git.
 
 ```bash
@@ -146,7 +154,7 @@ asyncio.run(main())
 kumbukumbu-rag --store-path ./data ingest ./documents --chunk-size 256 --overlap 50
 
 # Search
-kumbukumbu-rag --store-path ./data search "retrieval augmented generation" --k 5
+kumbukumbu-rag --store-path ./data search "retrieval augmented generation" -k 5
 
 # Interactive REPL
 kumbukumbu-rag --store-path ./data interactive
@@ -157,6 +165,10 @@ kumbukumbu-rag benchmark --iterations 1000
 # System info
 kumbukumbu-rag info
 ```
+
+> **Note:** Without an embedding model the CLI matches words, not meaning, and
+> says so. It takes the server's settings (`KUMBUKUMBU_RAG_EMBEDDING_PROVIDER`,
+> `KUMBUKUMBU_RAG_EMBEDDING_MODEL_PATH`…).
 
 > **Note:** Without `--store-path`, the CLI uses an ephemeral in-memory store. Data is lost when the process exits. Always use `--store-path` (or `KUMBUKUMBU_STORE_PATH`) for workflows that span multiple CLI invocations.
 
@@ -269,13 +281,15 @@ Choose the right strategy for your document type:
 
 | Strategy | How it works | Best for | Trade-off |
 |---|---|---|---|
-| **Fixed** | Split by character count with overlap | Predictable sizing, simple documents | Fast but may split mid-sentence |
-| **Sentence** | Split on sentence boundaries (`.!?`) | Articles, prose, general text | Preserves sentence integrity |
-| **Paragraph** | Split on paragraph breaks (`\n\n`) | Structured docs, reports | Maintains paragraph context |
-| **Semantic** | Cosine similarity between adjacent sentences | Diverse, topically-varied text | Best coherence, requires embeddings |
-| **Hierarchical** | Multi-level coarse-to-fine semantic splits | Complex, nested documents | Most accurate, highest compute cost |
+| **Fixed** | `min_chunk_size` characters each, with overlap | Predictable sizing, simple documents | Cuts mid-sentence |
+| **Sentence** | Whole sentences, up to `max_chunk_size` | Articles, prose, general text | Default |
+| **Paragraph** | One chunk per paragraph (blank lines) | Structured docs, reports | Short paragraphs stay alone |
+| **Semantic** | Sentences, broken where the vocabulary changes | Topically-varied text | Compares words, not meaning; needs no model |
+| **Hierarchical** | One chunk per paragraph; a long one is cut between sentences, with overlap | Long, sectioned documents | Each chunk knows its section |
 
-All strategies produce `ChunkWithMetadata` containing text, chunk ID, index, total count, sentence span, and arbitrary metadata.
+Sizes are in characters. A chunk is a passage of the text as it was written, and
+never exceeds `max_chunk_size`: a sentence or a paragraph over it is cut, between
+two words when there is one. All strategies produce `ChunkWithMetadata` containing text, chunk ID, index, total count, sentence span, and arbitrary metadata.
 
 ### Retrieval Pipeline
 
@@ -355,7 +369,7 @@ config = RAGServiceConfig(
 Open-source vector database with gRPC/REST API.
 
 ```bash
-pip install qdrant-client
+pip install "kumbukumbu-rag[qdrant]"
 ```
 
 ```python
@@ -376,7 +390,7 @@ config = RAGServiceConfig(
 Cloud-native vector database.
 
 ```bash
-pip install kumbukumbu-rag[pinecone]
+pip install "kumbukumbu-rag[pinecone]"
 ```
 
 ```python
@@ -384,7 +398,6 @@ config = RAGServiceConfig(
     vectorstore=VectorStoreConfig(
         backend=VectorStoreBackend.PINECONE,
         pinecone_api_key="your-key",          # or PINECONE_API_KEY env var
-        pinecone_environment="us-west4-gcp",  # or PINECONE_ENVIRONMENT env var
         index_name="my-index",                # must exist in Pinecone
         dimension=1536,
         metric="cosine",
@@ -398,7 +411,7 @@ config = RAGServiceConfig(
 Open-source vector database with GraphQL API.
 
 ```bash
-pip install weaviate-client
+pip install "kumbukumbu-rag[weaviate]"
 ```
 
 ```python
@@ -407,13 +420,27 @@ config = RAGServiceConfig(
         backend=VectorStoreBackend.WEAVIATE,
         weaviate_url="http://localhost:8080",
         weaviate_api_key="optional-api-key",
-        class_name="Document",
+        # weaviate_grpc_url="http://localhost:50051",  # when it is elsewhere
+        class_name="KumbukumbuDocs",          # auto-created, with its own schema
         dimension=1536,
         metric="cosine",
-        namespace="optional-tenant-id",
     )
 )
 ```
+
+### What holds on all of them
+
+- A document ingested again replaces its previous version; until the new one is
+  whole, or if it fails, the previous one stays. `await rag.delete("doc1")`
+  removes a document.
+- Two ingests of one document wait for each other within a process. From two
+  processes at once, the last to finish may remove both: give each document one writer.
+- A tenant and application only see, replace and delete their own documents.
+- `filters` (text, numbers, booleans) are applied by the store, before the best
+  `k` are taken.
+- A higher score is a closer match. With `euclidean` it is the distance, negated.
+
+These are tested against a real Qdrant, Weaviate and Pinecone Local.
 
 ---
 
@@ -439,7 +466,7 @@ kumbukumbu-rag/
 │   └── src/kumbukumbu_rag/
 │       ├── rag_service.py            # Main RAGService class
 │       ├── streaming.py              # Streaming support
-│       ├── context_enrichment.py     # Context augmentation
+│       ├── query_context_compressor.py  # Shortens what was retrieved
 │       ├── graph_retriever.py        # Knowledge graph retrieval
 │       └── rag/                      # Advanced modules
 ├── tests/                            # Repository checks
@@ -489,11 +516,11 @@ class ChunkingSettings(BaseModel):
     min_chunk_size: int = 200
     max_chunk_size: int = 800
     overlap: int = 50
-    similarity_threshold: float = 0.7   # semantic/hierarchical only
+    similarity_threshold: float = 0.7   # semantic only
 
 class VectorStoreConfig(BaseModel):
     backend: VectorStoreBackend         # IN_MEMORY | QDRANT | PINECONE | WEAVIATE
-    dimension: int = 1536
+    dimension: Optional[int] = None     # the embedding provider's
     metric: str = "cosine"              # cosine | euclidean | dot_product
     # Backend-specific fields...
 

@@ -86,6 +86,8 @@ class TestCheckpointManagerHealthCheck:
         cm.pool.get_stats.return_value = {"pool_available": 3, "pool_size": 10}
         result = await cm.health_check()
         assert result["status"] == "healthy"
+        # psycopg's "available" are the idle ones.
+        assert (result["connections_used"], result["connections_available"]) == (7, 3)
 
     @pytest.mark.asyncio
     async def test_health_pool_error(self):

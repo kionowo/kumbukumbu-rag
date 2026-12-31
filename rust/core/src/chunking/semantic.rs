@@ -1,9 +1,11 @@
-use super::{utils, Chunker};
+use super::{text, utils, Chunker};
 use crate::{models::ChunkWithMetadata, Error, Result};
-use std::collections::HashMap;
 
-/// Semantic chunker that splits on similarity boundaries
-/// Uses cosine similarity to find natural breaks between sentences
+/// Sentence chunker that also stops where the vocabulary changes.
+///
+/// Two neighbouring sentences are compared by the words they share, not by an
+/// embedding model: it needs none, and does not see that two different words
+/// mean the same thing.
 pub struct SemanticChunker {
     min_chunk_size: usize,
     max_chunk_size: usize,
@@ -32,28 +34,21 @@ impl SemanticChunker {
         })
     }
 
-    /// Simple embedding: create a basic TF vector for similarity computation
-    /// In production, would use actual embedding model
+    /// The words of a sentence, hashed into a vector: no case, no punctuation.
     fn embed_sentence(&self, text: &str) -> Vec<f32> {
-        // Simple word frequency-based "embedding" for testing
-        // Real implementation would use actual embeddings
-        let words: Vec<&str> = text.split_whitespace().collect();
-        let mut vector = vec![0.0; 100]; // 100-dim simple hash vector
-
-        for word in words {
-            let hash = word.chars().fold(0usize, |acc, c| {
-                acc.wrapping_mul(31).wrapping_add(c as usize)
-            });
-            let idx = hash % 100;
-            vector[idx] += 1.0;
+        let mut vector = vec![0.0; 100];
+        for word in text.split_whitespace() {
+            let hash = word
+                .chars()
+                .filter(|c| c.is_alphanumeric())
+                .flat_map(char::to_lowercase)
+                .fold(0usize, |acc, c| {
+                    acc.wrapping_mul(31).wrapping_add(c as usize)
+                });
+            if hash != 0 {
+                vector[hash % 100] += 1.0;
+            }
         }
-
-        // Normalize
-        let magnitude = vector.iter().map(|v| v * v).sum::<f32>().sqrt();
-        if magnitude > 0.0 {
-            vector.iter_mut().for_each(|v| *v /= magnitude);
-        }
-
         vector
     }
 
@@ -69,99 +64,39 @@ impl SemanticChunker {
             dot_product / (mag1 * mag2)
         }
     }
-
-    /// Split text into sentences and find semantic boundaries
-    fn split_on_semantic_boundaries(&self, text: &str) -> Vec<String> {
-        // First split on sentence boundaries
-        let sentences: Vec<&str> = text
-            .split(['.', '!', '?'])
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty())
-            .collect();
-
-        if sentences.is_empty() {
-            return Vec::new();
-        }
-
-        let mut chunks = Vec::new();
-        let mut current_chunk = Vec::new();
-        let mut prev_embedding: Option<Vec<f32>> = None;
-
-        for sentence in sentences.iter() {
-            let embedding = self.embed_sentence(sentence);
-
-            current_chunk.push(sentence.to_string());
-            let chunk_text = current_chunk.join(" ");
-
-            // Check if we should break on semantic boundary
-            let should_break = if let Some(prev) = &prev_embedding {
-                let similarity = self.cosine_similarity(prev, &embedding);
-                // Break if similarity drops below threshold or chunk is too long
-                similarity < self.similarity_threshold || chunk_text.len() >= self.max_chunk_size
-            } else {
-                chunk_text.len() >= self.max_chunk_size
-            };
-
-            if should_break && chunk_text.len() >= self.min_chunk_size {
-                chunks.push(chunk_text);
-                current_chunk = vec![sentence.to_string()];
-            }
-
-            prev_embedding = Some(embedding);
-
-            // Force break if chunk is too large
-            if current_chunk.join(" ").len() >= self.max_chunk_size {
-                chunks.push(current_chunk.join(" "));
-                current_chunk = Vec::new();
-            }
-        }
-
-        // Add remaining chunk
-        if !current_chunk.is_empty() {
-            let final_chunk = current_chunk.join(" ");
-            if !final_chunk.is_empty() {
-                chunks.push(final_chunk);
-            }
-        }
-
-        chunks
-    }
 }
 
 impl Chunker for SemanticChunker {
     fn chunk_text(&self, text: &str) -> Result<Vec<ChunkWithMetadata>> {
-        if text.is_empty() {
-            return Ok(Vec::new());
+        let sentences = text::sentences(text);
+        let vectors: Vec<Vec<f32>> = sentences
+            .iter()
+            .map(|s| self.embed_sentence(s.of(text)))
+            .collect();
+        let packed = text::pack(
+            text,
+            &sentences,
+            self.min_chunk_size,
+            self.max_chunk_size,
+            |i| {
+                i > 0
+                    && self.cosine_similarity(&vectors[i - 1], &vectors[i])
+                        < self.similarity_threshold
+            },
+        );
+        let mut chunks =
+            utils::annotate_chunks(packed.iter().map(|c| c.of(text).to_string()).collect());
+        for (chunk, span) in chunks.iter_mut().zip(&packed) {
+            chunk.sentence_span = Some((span.first, span.last + 1));
+            chunk
+                .metadata
+                .insert("strategy".to_string(), serde_json::json!("semantic"));
+            chunk.metadata.insert(
+                "similarity_threshold".to_string(),
+                serde_json::json!(self.similarity_threshold),
+            );
         }
-
-        let chunks = self.split_on_semantic_boundaries(text);
-        if chunks.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        let total_chunks = chunks.len();
-
-        Ok(chunks
-            .into_iter()
-            .enumerate()
-            .map(|(index, chunk_text)| {
-                let mut metadata = HashMap::new();
-                metadata.insert("strategy".to_string(), serde_json::json!("semantic"));
-                metadata.insert(
-                    "similarity_threshold".to_string(),
-                    serde_json::json!(self.similarity_threshold),
-                );
-
-                ChunkWithMetadata {
-                    text: chunk_text,
-                    chunk_id: format!("chunk_{}", index),
-                    chunk_index: index,
-                    total_chunks,
-                    sentence_span: None,
-                    metadata,
-                }
-            })
-            .collect())
+        Ok(chunks)
     }
 }
 
@@ -228,5 +163,25 @@ mod tests {
         // Valid: boundaries
         assert!(SemanticChunker::new(50, 300, 0.0).is_ok());
         assert!(SemanticChunker::new(50, 300, 1.0).is_ok());
+    }
+
+    #[test]
+    fn no_sentence_is_in_two_chunks() {
+        let chunker = SemanticChunker::new(20, 80, 0.7).unwrap();
+        let text =
+            "Bread needs flour and water. Rust has no collector. Paris is in France! Is it 3.14?";
+        let chunks = chunker.chunk_text(text).unwrap();
+        assert!(chunks.len() > 1);
+        let together: Vec<_> = chunks.iter().map(|c| c.text.as_str()).collect();
+        assert_eq!(together.join(" "), text);
+    }
+
+    #[test]
+    fn a_break_falls_before_the_sentence_that_differs() {
+        let chunker = SemanticChunker::new(10, 500, 0.3).unwrap();
+        let text = "The cat eats fish. The cat eats bread. Quantum computers use qubits.";
+        let chunks = chunker.chunk_text(text).unwrap();
+        assert_eq!(chunks[0].text, "The cat eats fish. The cat eats bread.");
+        assert_eq!(chunks[1].text, "Quantum computers use qubits.");
     }
 }

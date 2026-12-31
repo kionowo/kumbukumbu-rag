@@ -7,8 +7,11 @@ use axum::{
     routing::{delete, get, post},
     Router,
 };
+use kumbukumbu_rag_core::embeddings::{build_embedder, embedding_selection};
+use kumbukumbu_rag_core::embeddings::{BowEmbeddingProvider, BOW_DIMENSION};
+use kumbukumbu_rag_core::retrieval::higher_first;
+use kumbukumbu_rag_core::Backend as EmbeddingBackend;
 use kumbukumbu_rag_core::SpaceVerdict;
-use kumbukumbu_rag_core::{Backend as EmbeddingBackend, RetryConfig, Selection};
 use kumbukumbu_rag_core::{EmbeddingProvider, Purpose, KIND_CHUNK, KIND_COLMETA, KIND_DOCMETA};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -1460,52 +1463,6 @@ fn create_reranker() -> Option<Arc<dyn kumbukumbu_rag_core::retrieval::Reranker>
 }
 
 // ============================================================================
-// Bag-of-Words Embedding Provider (fallback when ONNX is unavailable)
-// ============================================================================
-
-/// Simple bag-of-words embedding provider used as fallback when the ONNX model
-/// is not available. Hashes whitespace tokens into a fixed-length vector.
-struct BowEmbeddingProvider;
-
-const BOW_DIMENSION: usize = 384;
-
-#[async_trait::async_trait]
-impl EmbeddingProvider for BowEmbeddingProvider {
-    async fn embed(
-        &self,
-        texts: &[String],
-    ) -> std::result::Result<Vec<Vec<f32>>, kumbukumbu_rag_core::embeddings::EmbeddingError> {
-        Ok(texts.iter().map(|t| bow_embed(t)).collect())
-    }
-
-    fn dims(&self) -> usize {
-        BOW_DIMENSION
-    }
-
-    fn name(&self) -> &str {
-        "bow-fallback"
-    }
-}
-
-fn bow_embed(text: &str) -> Vec<f32> {
-    use std::hash::{Hash, Hasher};
-    let mut vec = vec![0.0f32; BOW_DIMENSION];
-    for word in text.to_lowercase().split_whitespace() {
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        word.hash(&mut hasher);
-        let idx = (hasher.finish() as usize) % BOW_DIMENSION;
-        vec[idx] += 1.0;
-    }
-    let norm: f32 = vec.iter().map(|v| v * v).sum::<f32>().sqrt();
-    if norm > 0.0 {
-        for v in &mut vec {
-            *v /= norm;
-        }
-    }
-    vec
-}
-
-// ============================================================================
 // Auth Middleware
 // ============================================================================
 
@@ -1627,49 +1584,6 @@ async fn extract_tenant_scope(mut request: Request, next: Next) -> Response {
 // Main Application
 // ============================================================================
 
-const EMBEDDING_PREFIX: &str = "KUMBUKUMBU_RAG_EMBEDDING";
-
-/// The variable a `KUMBUKUMBU_RAG_EMBEDDING_*` name was spelled as before the
-/// shared selection, still read when the new one is unset.
-fn legacy_embedding_var(var: &str) -> Option<&'static str> {
-    match var.strip_prefix(EMBEDDING_PREFIX)? {
-        "_MODEL_PATH" => Some("KUMBUKUMBU_EMBEDDING_MODEL_DIR"),
-        "_MAX_SEQ_LENGTH" => Some("KUMBUKUMBU_EMBEDDING_MAX_SEQ"),
-        "_BATCH_SIZE" => Some("KUMBUKUMBU_EMBEDDING_BATCH_SIZE"),
-        _ => None,
-    }
-}
-
-/// What to embed with: `None` for bag-of-words (asked BY NAME), else the
-/// shared crate's [`Selection`] under `KUMBUKUMBU_RAG_EMBEDDING_*` — local
-/// (default), openai, google, mistral, voyage and the self-hosted servers.
-fn embedding_selection(
-    lookup: &dyn Fn(&str) -> Option<String>,
-) -> Result<Option<Selection>, kumbukumbu_rag_core::embeddings::EmbeddingError> {
-    let named = lookup(&format!("{EMBEDDING_PREFIX}_PROVIDER"))
-        .unwrap_or_default()
-        .trim()
-        .to_ascii_lowercase();
-    if matches!(named.as_str(), "bow" | "bag_of_words" | "bagofwords") {
-        return Ok(None);
-    }
-    let read = |var: &str| lookup(var).or_else(|| legacy_embedding_var(var).and_then(lookup));
-    let mut selection = Selection::from_lookup(EMBEDDING_PREFIX, read)?;
-    if selection.backend == EmbeddingBackend::Local
-        && read(&format!("{EMBEDDING_PREFIX}_MODEL_PATH")).is_none()
-    {
-        // Try common locations
-        let candidates = [std::path::PathBuf::from("./models/embedding")];
-        if let Some(found) = candidates
-            .iter()
-            .find(|p| p.join("model.onnx").exists() && p.join("tokenizer.json").exists())
-        {
-            selection.local.model_dir = found.clone();
-        }
-    }
-    Ok(Some(selection))
-}
-
 /// Build the configured embedding provider, or refuse to start.
 fn create_embedder() -> Arc<dyn EmbeddingProvider> {
     // Use the deterministic bag-of-words embedder when tests run, or when an
@@ -1684,15 +1598,7 @@ fn create_embedder() -> Arc<dyn EmbeddingProvider> {
         Err(e) => panic!("EMBEDDINGS: {e}"),
     };
 
-    // A hosted service gets the shared backoff on each HTTP request.
-    let built = match selection.remote_config() {
-        Ok(Some(remote)) => Ok(Arc::new(kumbukumbu_rag_core::OpenAIEmbeddingProvider::new(
-            remote.with_retry(RetryConfig::default()),
-        )) as Arc<dyn EmbeddingProvider>),
-        Ok(None) => selection.build(),
-        Err(e) => Err(e),
-    };
-    match built {
+    match build_embedder(&selection) {
         Ok(provider) => {
             tracing::info!(
                 provider = provider.name(),
@@ -3002,11 +2908,7 @@ async fn search_handler(
     };
 
     if !reranked {
-        results.sort_by(|a, b| {
-            b.score
-                .partial_cmp(&a.score)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
+        results.sort_by(|a, b| higher_first(a.score, b.score));
         results.truncate(request.k);
     }
 
@@ -3124,11 +3026,7 @@ async fn search_collection_handler(
     };
 
     if !reranked {
-        results.sort_by(|a, b| {
-            b.score
-                .partial_cmp(&a.score)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
+        results.sort_by(|a, b| higher_first(a.score, b.score));
         results.truncate(request.k);
     }
 
@@ -7769,7 +7667,11 @@ mod tests {
                 "_text": t, "_doc_checksum": checksum,
             });
             backend
-                .upsert(id, bow_embed(t), Some(payload))
+                .upsert(
+                    id,
+                    kumbukumbu_rag_core::embeddings::bow_embed(t),
+                    Some(payload),
+                )
                 .await
                 .unwrap();
         }
@@ -8022,7 +7924,7 @@ mod tests {
 
         // Stage a chunk directly in the backend (as an in-flight ingest would):
         // same scope, SAME vector as the query, but `_published=false`.
-        let q = bow_embed("published searchable content");
+        let q = kumbukumbu_rag_core::embeddings::bow_embed("published searchable content");
         let staged = serde_json::json!({
             "_kind": KIND_CHUNK, "_published": false,
             "_tenant_id": "default_tenant", "_app_id": "default_app",
@@ -8106,7 +8008,7 @@ mod tests {
                 .unwrap()
                 .insert("_text".into(), serde_json::json!(t));
         }
-        let vector = bow_embed(text.unwrap_or("legacy"));
+        let vector = kumbukumbu_rag_core::embeddings::bow_embed(text.unwrap_or("legacy"));
         backend.upsert(id, vector, Some(payload)).await.unwrap();
     }
 
@@ -8133,7 +8035,11 @@ mod tests {
                 "_text": chunk, "_doc_checksum": checksum,
             });
             backend
-                .upsert(900_000 - k as u64, bow_embed(chunk), Some(payload))
+                .upsert(
+                    900_000 - k as u64,
+                    kumbukumbu_rag_core::embeddings::bow_embed(chunk),
+                    Some(payload),
+                )
                 .await
                 .unwrap();
         }
@@ -8340,7 +8246,11 @@ mod tests {
                 "_chunk_size": 30u64, "_overlap": 5u64, "_text": c, "_doc_checksum": checksum,
             });
             backend
-                .upsert(8000 + k as u64, bow_embed(c), Some(payload))
+                .upsert(
+                    8000 + k as u64,
+                    kumbukumbu_rag_core::embeddings::bow_embed(c),
+                    Some(payload),
+                )
                 .await
                 .unwrap();
         }
@@ -8368,7 +8278,11 @@ mod tests {
                 "_text": c, "_doc_checksum": "deadbeef_not_the_real_checksum",
             });
             backend
-                .upsert(8500 + k as u64, bow_embed(c), Some(payload))
+                .upsert(
+                    8500 + k as u64,
+                    kumbukumbu_rag_core::embeddings::bow_embed(c),
+                    Some(payload),
+                )
                 .await
                 .unwrap();
         }
@@ -8837,6 +8751,7 @@ mod tests {
 #[cfg(test)]
 mod embedding_selection_tests {
     use super::*;
+    use kumbukumbu_rag_core::Selection;
     use std::collections::HashMap;
 
     fn select(vars: &[(&str, &str)]) -> Option<Selection> {

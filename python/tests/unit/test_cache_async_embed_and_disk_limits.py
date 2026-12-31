@@ -4,7 +4,6 @@ capacity/cleanup contract for EnterpriseCache."""
 import asyncio
 import json
 import os
-import sys
 import time
 import types
 
@@ -14,27 +13,10 @@ from kumbukumbu_rag.rag import enterprise_cache as ec_mod
 from kumbukumbu_rag.rag.enterprise_cache import CacheEntry, EnterpriseCache
 
 
-def _install_fake_embeddings(model):
-    fake = types.ModuleType("kumbukumbu_rag.rag.embeddings")
-    fake.get_embeddings_model = lambda: model
-    sys.modules["kumbukumbu_rag.rag.embeddings"] = fake
-
-
-def _remove_fake_embeddings():
-    sys.modules.pop("kumbukumbu_rag.rag.embeddings", None)
-
-
 @pytest.fixture
 def fake_embeddings():
-    """Install a fake embeddings module; yield a mutable holder for the model."""
-    holder = types.SimpleNamespace(model=None)
-    fake = types.ModuleType("kumbukumbu_rag.rag.embeddings")
-    fake.get_embeddings_model = lambda: holder.model
-    sys.modules["kumbukumbu_rag.rag.embeddings"] = fake
-    try:
-        yield holder
-    finally:
-        _remove_fake_embeddings()
+    """A mutable holder for the cache's embedder."""
+    return types.SimpleNamespace(model=None)
 
 
 def _semantic_cache(tmp_path, **kw):
@@ -59,7 +41,7 @@ class TestAsyncEmbedEventLoop:
                 return [1.0, 0.0, 0.0]
 
         fake_embeddings.model = SlowEmbedder()
-        cache = _semantic_cache(tmp_path)
+        cache = _semantic_cache(tmp_path, embedder=fake_embeddings.model)
 
         ticks = 0
         stop = asyncio.Event()
@@ -91,7 +73,7 @@ class TestAsyncEmbedEventLoop:
                 return [0.5, 0.5, 0.0]
 
         fake_embeddings.model = CountingEmbedder()
-        cache = _semantic_cache(tmp_path)
+        cache = _semantic_cache(tmp_path, embedder=fake_embeddings.model)
         norm = cache._normalize_query("same question")
 
         results = await asyncio.gather(*[cache._embed_query_cached_async(norm) for _ in range(8)])
@@ -114,7 +96,7 @@ class TestAsyncEmbedEventLoop:
                 return [9.0, 9.0, 9.0]
 
         fake_embeddings.model = AsyncEmbedder()
-        cache = _semantic_cache(tmp_path)
+        cache = _semantic_cache(tmp_path, embedder=fake_embeddings.model)
         emb = await cache._embed_query_cached_async(cache._normalize_query("q"))
         assert emb == [0.0, 1.0, 0.0]
         assert used == {"async": 1, "sync": 0}
@@ -126,7 +108,7 @@ class TestAsyncEmbedEventLoop:
                 raise RuntimeError("model down")
 
         fake_embeddings.model = FailingEmbedder()
-        cache = _semantic_cache(tmp_path)
+        cache = _semantic_cache(tmp_path, embedder=fake_embeddings.model)
         norm = cache._normalize_query("q")
 
         with pytest.raises(RuntimeError):
@@ -137,7 +119,7 @@ class TestAsyncEmbedEventLoop:
             def embed_query(self, q):
                 return [1.0]
 
-        fake_embeddings.model = OkEmbedder()
+        cache.embedder = OkEmbedder()
         assert await cache._embed_query_cached_async(norm) == [1.0]
 
     @pytest.mark.asyncio
@@ -150,7 +132,7 @@ class TestAsyncEmbedEventLoop:
                 return [0.1, 0.2]
 
         fake_embeddings.model = Embedder()
-        cache = _semantic_cache(tmp_path)
+        cache = _semantic_cache(tmp_path, embedder=fake_embeddings.model)
         await cache.cache_query_response("hello world", {"answer": "hi", "success": True})
         assert len(cache.semantic_index) == 1
 

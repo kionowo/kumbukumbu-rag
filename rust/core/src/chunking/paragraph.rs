@@ -1,20 +1,25 @@
-use super::Chunker;
+use super::{text, utils, Chunker};
 use crate::{models::ChunkWithMetadata, Result};
-use lazy_static::lazy_static;
-use regex::Regex;
-use std::collections::HashMap;
 
-lazy_static! {
-    static ref PARAGRAPH_REGEX: Regex = Regex::new(r"\n\s*\n").unwrap();
+/// Paragraph-based chunker that splits on blank lines
+pub struct ParagraphChunker {
+    /// The smallest and the largest piece a paragraph is cut into.
+    limits: Option<(usize, usize)>,
 }
 
-/// Paragraph-based chunker that splits on double newlines
-pub struct ParagraphChunker;
-
 impl ParagraphChunker {
-    /// Create a new paragraph chunker
+    /// One chunk per paragraph, however long.
     pub fn new() -> Self {
-        ParagraphChunker
+        ParagraphChunker { limits: None }
+    }
+
+    /// One chunk per paragraph, except that one over `max_chunk_size` characters
+    /// is cut between its sentences (see [`SentenceChunker`](super::SentenceChunker)).
+    pub fn with_limits(min_chunk_size: usize, max_chunk_size: usize) -> Result<Self> {
+        utils::validate_config(min_chunk_size, max_chunk_size, 0)?;
+        Ok(ParagraphChunker {
+            limits: Some((min_chunk_size, max_chunk_size)),
+        })
     }
 }
 
@@ -26,34 +31,18 @@ impl Default for ParagraphChunker {
 
 impl Chunker for ParagraphChunker {
     fn chunk_text(&self, text: &str) -> Result<Vec<ChunkWithMetadata>> {
-        if text.is_empty() {
-            return Ok(Vec::new());
+        let mut chunks = Vec::new();
+        for paragraph in text::paragraphs(text) {
+            match self.limits {
+                Some((min, max)) => chunks.extend(
+                    text::pack(paragraph, &text::sentences(paragraph), min, max, |_| false)
+                        .iter()
+                        .map(|c| c.of(paragraph).to_string()),
+                ),
+                None => chunks.push(paragraph.to_string()),
+            }
         }
-
-        let paragraphs: Vec<String> = PARAGRAPH_REGEX
-            .split(text)
-            .map(|p| p.trim().to_string())
-            .filter(|p| !p.is_empty())
-            .collect();
-
-        if paragraphs.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        let total_chunks = paragraphs.len();
-
-        Ok(paragraphs
-            .into_iter()
-            .enumerate()
-            .map(|(index, chunk_text)| ChunkWithMetadata {
-                text: chunk_text,
-                chunk_id: format!("chunk_{}", index),
-                chunk_index: index,
-                total_chunks,
-                sentence_span: None,
-                metadata: HashMap::new(),
-            })
-            .collect())
+        Ok(utils::annotate_chunks(chunks))
     }
 }
 

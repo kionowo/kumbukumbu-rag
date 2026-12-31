@@ -509,6 +509,7 @@ class TestRAGPipelineQueryAux:
             "max_docs": 2,
             "max_tokens": 100,
             "quality_mode": svc.quality_mode.value,
+            "max_doc_chars": svc.max_doc_chars,
         }
         await svc.cache.cache_query_response(
             "what is law 1",

@@ -155,19 +155,11 @@ async def stream_query_results_iter(
     emitter: Optional[RAGEventEmitter] = None,
     filters: Optional[Dict[str, Any]] = None,
 ) -> AsyncIterator["QueryResult"]:
-    """Async generator that yields retrieval results incrementally.
+    """Async generator variant of :func:`stream_query_results`: it yields the
+    results one by one, each after its event.
 
-    This is an async generator variant of :func:`stream_query_results` that yields
-    results one-by-one as they are emitted, rather than collecting all results
-    before returning them.
-
-    Note: The current implementation awaits the full query before yielding, but
-    each result is yielded immediately after emission rather than batched.
-
-    # TODO: This is not yet *true* incremental streaming — ``RAGService.query``
-    # resolves the entire result set before the first ``yield``. Once the
-    # underlying service exposes incremental retrieval, rework this to yield
-    # each result as it is produced rather than after the full query completes.
+    The search itself is not incremental: the first result comes when the whole
+    query has been answered.
     """
 
     if emitter is None:

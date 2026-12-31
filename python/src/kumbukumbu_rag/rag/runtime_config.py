@@ -9,7 +9,7 @@ DEFAULTS: Dict[str, Any] = {
     "RAG_DEFAULT_K": 4,
     "RAG_QUALITY_MODE": "hybrid",  # none|hybrid|full
     "RAG_ENABLE_CACHE": "true",
-    "RAG_SEMANTIC_SIMILARITY_THRESHOLD": 0.85,
+    "RAG_SEMANTIC_SIMILARITY_THRESHOLD": 0.95,
 }
 
 
@@ -44,12 +44,11 @@ def get_context_enrichment_config() -> Dict[str, Any]:
     return {"enabled": enabled}
 
 
-# Embedding model registry (simple in-memory mapping for tests)
+# Embedding model per domain
 EMBEDDING_MODEL_REGISTRY: Dict[str, str] = {}
 
-# Configuration des embeddings
-# ENTERPRISE OPTIMIZATION: Ultra-fast model for sub-2s response times
-EMBEDDING_MODEL = "sentence-transformers/all-MiniLM-L6-v2"  # 10x faster than mpnet-base-v2
+# The default embedding model
+EMBEDDING_MODEL = "sentence-transformers/all-MiniLM-L6-v2"
 
 
 def register_embedding_model(domain: str, model_name: str) -> None:

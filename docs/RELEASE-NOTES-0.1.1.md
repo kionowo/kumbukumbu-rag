@@ -1,6 +1,10 @@
 # kumbukumbu-rag 0.1.1
 
-**Upgrade if you run the server.** Four defects of 0.1.0 touch your data:
+**Upgrade, whether you use the server, the Python package or the command line.**
+
+## Server
+
+Four defects of 0.1.0 touch your data:
 
 - **A deleted text could still be found.** When one ingest request held two
   documents with the same id, both were stored and only the last could be
@@ -35,7 +39,33 @@ Also:
 - Without `KUMBUKUMBU_RAG_EMBEDDING_MODEL_PATH`, the server only tries
   `./models/embedding`. The Docker images set the path: nothing changes there.
 
-Stored documents need no new ingestion. The Python package is that of 0.1.0,
-except for what it uses of the Rust core above.
+What the server stored needs no new ingestion.
+
+## Python package
+
+- **A replaced document was still found** with the in-memory store, the default.
+- **The answer cache could mix two tenants** (batches, or a `:` in a name), and
+  `RAGPipeline` went on answering from a document for up to a day after it was
+  replaced or deleted. Neither happens any more. Delete the cache directory of 0.1.0
+  (`data/rag/enterprise_cache`): its files are not read again.
+- **The text was altered when cut into chunks**: "3.14" became "3 14". This is the
+  default strategy: **ingest your documents again** to have them as written. The
+  `hierarchical` strategy lost sentences longer than the limit, and `fixed` stopped
+  on accented letters.
+- **A failed or cancelled ingest** no longer damages the version in place.
+- **Weaviate works**, with its v4 client; on a serverless Pinecone index a replaced
+  document leaves.
+- `RAGPipeline` gives the model whole passages, not their first 150 characters. Its
+  prompts are longer: set `max_doc_chars=150` for those of 0.1.0.
+- New: `await rag.delete("doc-1")`.
+
+## Command line
+
+**`search` now finds what answers the query.** In 0.1.0 its vectors were for
+demonstration, and any query found any document. It uses the server's embedding
+settings; without a model it matches words, and says so. A store made by 0.1.0 is
+converted when it is opened. `--chunk-size` and `--overlap` are applied.
+
+The [changelog](../CHANGELOG.md) has the rest.
 
 Python 3.12, 3.13 and 3.14.

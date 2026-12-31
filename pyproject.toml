@@ -32,7 +32,16 @@ dependencies = [
 
 [project.optional-dependencies]
 pinecone = [
-    "pinecone-client>=3.0.0",
+    "pinecone>=7.0.0",
+]
+qdrant = [
+    "qdrant-client>=1.10.0",
+]
+weaviate = [
+    "weaviate-client>=4.16.0",
+]
+neo4j = [
+    "neo4j>=5.0.0",
 ]
 # `kumbukumbu_rag.rag.checkpointing` (LangGraph state in Postgres). Nothing
 # else in the package imports it, so the base install does not carry it.
@@ -51,7 +60,8 @@ dev = [
     "pytest-timeout>=2.3.0",
     # test_checkpointing_pool imports the module the `checkpointing` extra serves.
     "kumbukumbu-rag[checkpointing]",
-    "qdrant-client>=1.7.0",
+    # The vector store tests drive the real clients.
+    "kumbukumbu-rag[pinecone,qdrant,weaviate,neo4j]",
     # Thirteen tests import it. Undeclared, they skipped on every machine that
     # had not installed it by hand — which reads as coverage that is optional
     # and is really coverage that was absent.

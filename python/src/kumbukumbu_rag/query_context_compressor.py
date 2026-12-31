@@ -73,7 +73,9 @@ class ContextCompressor(BaseModel):
             texts = [r.text for r in results[: self.config.max_chunks]]
             return "\n\n".join(texts)
 
-        return (response_text or "").strip()
+        # An empty summary would leave the reader nothing: the passages, then.
+        summary = (response_text or "").strip()
+        return summary or "\n\n".join(r.text for r in results[: self.config.max_chunks])
 
     @staticmethod
     def _build_prompt(query: str, results: Sequence["QueryResult"]) -> str:

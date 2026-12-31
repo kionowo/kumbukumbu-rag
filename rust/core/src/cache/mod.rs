@@ -121,7 +121,8 @@ where
 
     async fn set(&self, key: &str, value: V, ttl: Option<Duration>) -> Result<()> {
         let mut cache = self.inner.lock().unwrap();
-        let expires_at = ttl.map(|d| Instant::now() + d);
+        // A TTL too long to be counted never ends.
+        let expires_at = ttl.and_then(|d| Instant::now().checked_add(d));
         cache.put(key.to_string(), L1Entry { value, expires_at });
         Ok(())
     }
@@ -172,6 +173,46 @@ where
     fn namespaced_key(&self, key: &str) -> String {
         format!("{}:{}", self.key_prefix, key)
     }
+
+    /// The pattern of every key of this cache. `*`, `?` and `[` mean themselves
+    /// in the prefix: a wildcard there would clear the keys of other caches.
+    fn clear_pattern(&self) -> String {
+        let mut pattern = String::with_capacity(self.key_prefix.len() + 2);
+        for c in self.key_prefix.chars() {
+            if matches!(c, '*' | '?' | '[' | ']' | '^' | '-' | '\\') {
+                pattern.push('\\');
+            }
+            pattern.push(c);
+        }
+        pattern.push_str(":*");
+        pattern
+    }
+
+    /// A value and how long Redis will still keep it (`None`: no limit).
+    async fn get_with_ttl(&self, key: &str) -> Result<Option<(V, Option<Duration>)>> {
+        let mut conn = self
+            .client
+            .get_multiplexed_async_connection()
+            .await
+            .map_err(|e| Error::StorageError(format!("Redis connection error: {e}")))?;
+        let key = self.namespaced_key(key);
+        let (data, left): (Option<Vec<u8>>, i64) = redis::pipe()
+            .get(&key)
+            .pttl(&key)
+            .query_async(&mut conn)
+            .await
+            .map_err(|e| Error::StorageError(format!("Redis GET error: {e}")))?;
+        let Some(bytes) = data else {
+            return Ok(None);
+        };
+        let value = serde_json::from_slice(&bytes).map_err(Error::SerializationError)?;
+        // -1: the key does not expire. -2: it just did.
+        let left = match left {
+            -1 => None,
+            left => Some(Duration::from_millis(left.max(0) as u64)),
+        };
+        Ok(Some((value, left)))
+    }
 }
 
 #[async_trait]
@@ -180,25 +221,7 @@ where
     V: Clone + Send + Sync + Serialize + DeserializeOwned + 'static,
 {
     async fn get(&self, key: &str) -> Result<Option<V>> {
-        use redis::AsyncCommands;
-        let mut conn = self
-            .client
-            .get_multiplexed_async_connection()
-            .await
-            .map_err(|e| Error::StorageError(format!("Redis connection error: {e}")))?;
-
-        let key = self.namespaced_key(key);
-        let data: Option<Vec<u8>> = conn
-            .get(key)
-            .await
-            .map_err(|e| Error::StorageError(format!("Redis GET error: {e}")))?;
-
-        if let Some(bytes) = data {
-            let value = serde_json::from_slice(&bytes).map_err(Error::SerializationError)?;
-            Ok(Some(value))
-        } else {
-            Ok(None)
-        }
+        Ok(self.get_with_ttl(key).await?.map(|(value, _)| value))
     }
 
     async fn set(&self, key: &str, value: V, ttl: Option<Duration>) -> Result<()> {
@@ -214,10 +237,12 @@ where
         let ttl = ttl.or(self.default_ttl);
 
         if let Some(ttl) = ttl {
-            let seconds = ttl.as_secs();
-            conn.set_ex::<_, _, ()>(key, bytes, seconds)
+            // In milliseconds: Redis refuses the 0 a TTL under a second would
+            // round to. The upper bound is what it can add to a date.
+            let millis = ttl.as_millis().clamp(1, (i64::MAX / 4) as u128) as u64;
+            conn.pset_ex::<_, _, ()>(key, bytes, millis)
                 .await
-                .map_err(|e| Error::StorageError(format!("Redis SETEX error: {e}")))?;
+                .map_err(|e| Error::StorageError(format!("Redis PSETEX error: {e}")))?;
         } else {
             conn.set::<_, _, ()>(key, bytes)
                 .await
@@ -251,7 +276,7 @@ where
             .await
             .map_err(|e| Error::StorageError(format!("Redis connection error: {e}")))?;
 
-        let pattern = format!("{}:*", self.key_prefix);
+        let pattern = self.clear_pattern();
         let mut cursor: u64 = 0;
         loop {
             let (next_cursor, keys): (u64, Vec<String>) = redis::cmd("SCAN")
@@ -378,8 +403,8 @@ where
     l1: Arc<L1LruCache<V>>,
     l2: Arc<RedisCache<V>>,
     metrics: Arc<CacheMetrics>,
-    /// TTL to apply to entries promoted from L2 into L1.
-    promotion_ttl: Option<Duration>,
+    /// TTL of an entry set without one, in both levels.
+    default_ttl: Option<Duration>,
 }
 
 impl<V> MultiLevelCache<V>
@@ -393,13 +418,12 @@ where
         default_ttl: Option<Duration>,
     ) -> Result<Self> {
         let l1 = Arc::new(L1LruCache::new(l1_capacity));
-        let promotion_ttl = default_ttl;
         let l2 = Arc::new(RedisCache::new(redis_url, redis_prefix, default_ttl)?);
         Ok(Self {
             l1,
             l2,
             metrics: Arc::new(CacheMetrics::default()),
-            promotion_ttl,
+            default_ttl,
         })
     }
 
@@ -424,9 +448,9 @@ where
         }
 
         // L2
-        if let Some(v) = self.l2.get(key).await? {
-            // Populate L1 for faster subsequent access, using the configured promotion TTL.
-            self.l1.set(key, v.clone(), self.promotion_ttl).await?;
+        if let Some((v, left)) = self.l2.get_with_ttl(key).await? {
+            // Kept in L1 for as long as Redis still would, not longer.
+            self.l1.set(key, v.clone(), left).await?;
             self.update_l1_size_metric();
             self.metrics.record_get(Some(2), start.elapsed(), true);
             return Ok(Some(v));
@@ -439,6 +463,7 @@ where
     /// Set a value into both L1 and L2.
     pub async fn set(&self, key: &str, value: V, ttl: Option<Duration>) -> Result<()> {
         let start = Instant::now();
+        let ttl = ttl.or(self.default_ttl);
         self.l1.set(key, value.clone(), ttl).await?;
         self.update_l1_size_metric();
         self.l2.set(key, value, ttl).await?;
@@ -462,18 +487,23 @@ where
         Ok(())
     }
 
-    /// Get a cached value, computing and populating it on miss.
+    /// Get a cached value, computing and populating it on miss. A cache that
+    /// cannot be reached is a miss, not a failure: the value is computed.
     pub async fn get_or_compute<F, Fut>(&self, key: &str, ttl: Option<Duration>, f: F) -> Result<V>
     where
         F: FnOnce() -> Fut + Send,
         Fut: std::future::Future<Output = Result<V>> + Send,
     {
-        if let Some(v) = self.get(key).await? {
-            return Ok(v);
+        match self.get(key).await {
+            Ok(Some(v)) => return Ok(v),
+            Ok(None) => {}
+            Err(e) => tracing::warn!(error = %e, "cache read failed; computing the value"),
         }
 
         let value = f().await?;
-        self.set(key, value.clone(), ttl).await?;
+        if let Err(e) = self.set(key, value.clone(), ttl).await {
+            tracing::warn!(error = %e, "cache write failed; the value is not kept");
+        }
         Ok(value)
     }
 
@@ -544,6 +574,13 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_wildcard_in_a_prefix_means_itself() {
+        let cache: RedisCache<String> =
+            RedisCache::new("redis://127.0.0.1", "a*[b]?", None).unwrap();
+        assert_eq!(cache.clear_pattern(), r"a\*\[b\]\?:*");
+    }
 
     #[tokio::test]
     async fn test_l1_lru_basic() {

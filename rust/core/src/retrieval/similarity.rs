@@ -16,6 +16,14 @@ pub struct ScoredResult {
     pub payload: Option<serde_json::Value>,
 }
 
+/// Orders two scores, the higher one first and a NaN last. A vector holding an
+/// infinite value scores NaN, and a sort whose comparison takes NaN for equal to
+/// everything may panic.
+pub fn higher_first(a: f32, b: f32) -> std::cmp::Ordering {
+    b.partial_cmp(&a)
+        .unwrap_or_else(|| a.is_nan().cmp(&b.is_nan()))
+}
+
 /// In-memory vector store for similarity search
 pub struct SimilaritySearch {
     vectors: HashMap<u64, Vec<f32>>,
@@ -56,9 +64,10 @@ impl SimilaritySearch {
             return Err(crate::Error::from("Vector dimension mismatch"));
         }
         self.vectors.insert(id, vector);
-        if let Some(p) = payload {
-            self.payloads.insert(id, p);
-        }
+        match payload {
+            Some(p) => self.payloads.insert(id, p),
+            None => self.payloads.remove(&id),
+        };
         Ok(())
     }
 
@@ -126,11 +135,7 @@ impl SimilaritySearch {
         }
 
         // Sort by score descending
-        results.sort_by(|a, b| {
-            b.score
-                .partial_cmp(&a.score)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
+        results.sort_by(|a, b| higher_first(a.score, b.score).then(a.id.cmp(&b.id)));
         results.truncate(k);
         results
     }

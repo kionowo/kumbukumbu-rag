@@ -15,7 +15,10 @@ def __getattr__(name):
     """
     import importlib
 
+    module = f"{__name__}.{name}"
     try:
-        return importlib.import_module(f"{__name__}.{name}")
-    except ImportError:
-        raise AttributeError(f"module {__name__!r} has no attribute {name!r}") from None
+        return importlib.import_module(module)
+    except ModuleNotFoundError as e:
+        # A module that is there and lacks a dependency says which one.
+        reason = "" if e.name == module else f" ({e})"
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}{reason}") from None

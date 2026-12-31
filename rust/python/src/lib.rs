@@ -1,5 +1,5 @@
-use std::collections::HashMap;
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use pyo3::exceptions::PyException;
@@ -7,7 +7,6 @@ use pyo3::prelude::*;
 use pyo3::types::PyModule;
 
 use pyo3_async_runtimes::tokio::future_into_py;
-use tokio::sync::Mutex;
 
 use kumbukumbu_rag_core as core;
 
@@ -118,8 +117,11 @@ impl PyChunker {
     }
 
     /// Chunk text into smaller pieces.
-    pub fn chunk(&self, text: &str) -> PyResult<Vec<PyChunk>> {
-        let chunks = self.inner.chunk_text(text).map_err(map_core_error)?;
+    pub fn chunk(&self, py: Python<'_>, text: &str) -> PyResult<Vec<PyChunk>> {
+        // Other Python threads run meanwhile: a long document takes a while.
+        let chunks = py
+            .detach(|| self.inner.chunk_text(text))
+            .map_err(map_core_error)?;
         Ok(chunks.into_iter().map(PyChunk::from).collect())
     }
 }
@@ -127,10 +129,6 @@ impl PyChunker {
 // -----------------------------------------------------------------------------
 // VectorStore bindings (in-memory backend)
 // -----------------------------------------------------------------------------
-
-enum StoreBackend {
-    InMemory(InMemoryVectorStore),
-}
 
 #[pyclass(name = "SearchResult")]
 #[derive(Debug, Clone)]
@@ -156,6 +154,33 @@ impl PySearchResult {
     }
 }
 
+/// Convert a Python object into JSON, by Python's own `json.dumps`. NaN and
+/// infinity, which JSON does not have, are refused.
+fn py_to_json_value(py: Python<'_>, object: &Bound<'_, PyAny>) -> PyResult<serde_json::Value> {
+    let json: String = py
+        .import("json")?
+        .call_method1("dumps", (object,))
+        .map_err(|e| {
+            KumbukumbuError::new_err(format!(
+                "metadata must be JSON-serializable (e.g. a dict of primitives): {e}"
+            ))
+        })?
+        .extract()?;
+    serde_json::from_str(&json)
+        .map_err(|e| KumbukumbuError::new_err(format!("metadata is not valid JSON: {e}")))
+}
+
+/// The same, for the fields a search or a lookup asks for.
+fn py_to_fields(
+    py: Python<'_>,
+    object: &Bound<'_, PyAny>,
+) -> PyResult<serde_json::Map<String, serde_json::Value>> {
+    match py_to_json_value(py, object)? {
+        serde_json::Value::Object(fields) => Ok(fields),
+        _ => Err(KumbukumbuError::new_err("filter must be a dict")),
+    }
+}
+
 /// Convert a serde_json::Value into a native Python object.
 fn json_value_to_py(py: Python<'_>, v: &serde_json::Value) -> PyResult<Py<PyAny>> {
     // Leverage PyO3's built-in serde support: pythonize the Value via json.loads.
@@ -177,9 +202,40 @@ impl From<ScoredResult> for PySearchResult {
     }
 }
 
+/// The metadata key the Python package keeps a chunk's document under.
+const DOCUMENT_ID: &str = "document_id";
+
 #[pyclass(name = "VectorStore")]
 pub struct PyVectorStore {
-    inner: Arc<Mutex<StoreBackend>>,
+    inner: Arc<InMemoryVectorStore>,
+    /// The ids written for each document, so that finding them does not read the
+    /// whole store: every ingest does it. An id here may have been deleted since.
+    documents: Arc<Mutex<HashMap<String, HashSet<u64>>>>,
+}
+
+impl PyVectorStore {
+    fn ids_holding(&self, fields: &serde_json::Map<String, serde_json::Value>) -> Vec<u64> {
+        let Some(document) = fields.get(DOCUMENT_ID).and_then(|d| d.as_str()) else {
+            return self.inner.ids_where(fields);
+        };
+        let mut documents = self.documents.lock().expect("lock poisoned");
+        let Some(written) = documents.get(document) else {
+            return Vec::new();
+        };
+        // What is gone from the store, and only that, is forgotten here too.
+        let only_document =
+            serde_json::Map::from_iter([(DOCUMENT_ID.to_string(), fields[DOCUMENT_ID].clone())]);
+        let left = self
+            .inner
+            .ids_among(written.iter().copied(), &only_document);
+        let found = self.inner.ids_among(left.iter().copied(), fields);
+        if left.is_empty() {
+            documents.remove(document);
+        } else {
+            documents.insert(document.to_string(), left.into_iter().collect());
+        }
+        found
+    }
 }
 
 #[pymethods]
@@ -206,9 +262,9 @@ impl PyVectorStore {
             )));
         }
 
-        let store = InMemoryVectorStore::with_metric(dimension, metric);
         Ok(Self {
-            inner: Arc::new(Mutex::new(StoreBackend::InMemory(store))),
+            inner: Arc::new(InMemoryVectorStore::with_metric(dimension, metric)),
+            documents: Arc::default(),
         })
     }
 
@@ -219,6 +275,7 @@ impl PyVectorStore {
     }
 
     /// Upsert a vector with optional JSON-serializable metadata.
+    #[pyo3(signature = (id, vector, metadata = None))]
     fn upsert<'py>(
         &'py self,
         py: Python<'py>,
@@ -226,34 +283,23 @@ impl PyVectorStore {
         vector: Vec<f32>,
         metadata: Option<Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let inner = self.inner.clone();
-        let metadata_value = match metadata {
-            Some(ref m) => {
-                // Convert Python object to structured JSON via Python's json.dumps
-                let json_mod = py.import("json")?;
-                let json_str: String = json_mod
-                    .call_method1("dumps", (m,))
-                    .map_err(|_| {
-                        KumbukumbuError::new_err(
-                            "metadata must be JSON-serializable (e.g. a dict of primitives)",
-                        )
-                    })?
-                    .extract()?;
-                let value: serde_json::Value = serde_json::from_str(&json_str)
-                    .unwrap_or_else(|_| serde_json::Value::Object(Default::default()));
-                Some(value)
-            }
-            None => None,
-        };
+        let store = self.inner.clone();
+        let metadata = metadata.map(|m| py_to_json_value(py, &m)).transpose()?;
+        let document = metadata
+            .as_ref()
+            .and_then(|m| m.get(DOCUMENT_ID))
+            .and_then(|d| d.as_str())
+            .map(str::to_string);
+        let documents = self.documents.clone();
         future_into_py(py, async move {
-            let mut guard = inner.lock().await;
-            match &mut *guard {
-                StoreBackend::InMemory(store) => {
-                    store
-                        .upsert(id, vector, metadata_value)
-                        .await
-                        .map_err(map_core_error)?;
-                }
+            store
+                .upsert(id, vector, metadata)
+                .await
+                .map_err(map_core_error)?;
+            // After the write: an id not in the store yet would be forgotten.
+            if let Some(document) = document {
+                let mut documents = documents.lock().expect("lock poisoned");
+                documents.entry(document).or_default().insert(id);
             }
             Ok(())
         })
@@ -261,33 +307,56 @@ impl PyVectorStore {
 
     /// Delete a vector by id.
     fn delete<'py>(&'py self, py: Python<'py>, id: u64) -> PyResult<Bound<'py, PyAny>> {
-        let inner = self.inner.clone();
-        future_into_py(py, async move {
-            let mut guard = inner.lock().await;
-            match &mut *guard {
-                StoreBackend::InMemory(store) => {
-                    store.delete(id).await.map_err(map_core_error)?;
-                }
-            }
-            Ok(())
-        })
+        let store = self.inner.clone();
+        future_into_py(
+            py,
+            async move { store.delete(id).await.map_err(map_core_error) },
+        )
     }
 
-    /// Search for similar vectors.
+    /// The ids of the vectors whose metadata holds `value` under `key`.
+    fn find_ids_by_metadata(
+        &self,
+        py: Python<'_>,
+        key: String,
+        value: Bound<'_, PyAny>,
+    ) -> PyResult<Vec<u64>> {
+        let fields = serde_json::Map::from_iter([(key, py_to_json_value(py, &value)?)]);
+        Ok(py.detach(|| self.ids_holding(&fields)))
+    }
+
+    /// Those of `ids` that are stored.
+    fn existing_ids(&self, ids: Vec<u64>) -> Vec<u64> {
+        ids.into_iter()
+            .filter(|id| self.inner.contains(*id))
+            .collect()
+    }
+
+    /// The ids of the vectors whose metadata holds every key and value of `filter`.
+    fn find_ids(&self, py: Python<'_>, filter: Bound<'_, PyAny>) -> PyResult<Vec<u64>> {
+        let fields = py_to_fields(py, &filter)?;
+        Ok(py.detach(|| self.ids_holding(&fields)))
+    }
+
+    /// Search for similar vectors, among those whose metadata holds every key and
+    /// value of `filter` when it is given.
+    #[pyo3(signature = (query, k, filter = None))]
     fn search<'py>(
         &'py self,
         py: Python<'py>,
         query: Vec<f32>,
         k: usize,
+        filter: Option<Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let inner = self.inner.clone();
+        let store = self.inner.clone();
+        let fields = filter
+            .map(|f| py_to_fields(py, &f))
+            .transpose()?
+            .unwrap_or_default();
         future_into_py(py, async move {
-            let guard = inner.lock().await;
-            let results: Vec<ScoredResult> = match &*guard {
-                StoreBackend::InMemory(store) => {
-                    store.search(&query, k).await.map_err(map_core_error)?
-                }
-            };
+            let results = store
+                .search_where(&query, k, &fields)
+                .map_err(map_core_error)?;
             Ok(results
                 .into_iter()
                 .map(PySearchResult::from)
@@ -297,28 +366,20 @@ impl PyVectorStore {
 
     /// Count stored vectors.
     fn count<'py>(&'py self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let inner = self.inner.clone();
-        future_into_py(py, async move {
-            let guard = inner.lock().await;
-            let count = match &*guard {
-                StoreBackend::InMemory(store) => store.count().await.map_err(map_core_error)?,
-            };
-            Ok(count)
-        })
+        let store = self.inner.clone();
+        future_into_py(
+            py,
+            async move { store.count().await.map_err(map_core_error) },
+        )
     }
 
     /// Clear all vectors from the store.
     fn clear<'py>(&'py self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let inner = self.inner.clone();
-        future_into_py(py, async move {
-            let mut guard = inner.lock().await;
-            match &mut *guard {
-                StoreBackend::InMemory(store) => {
-                    store.clear().await.map_err(map_core_error)?;
-                }
-            }
-            Ok(())
-        })
+        let store = self.inner.clone();
+        future_into_py(
+            py,
+            async move { store.clear().await.map_err(map_core_error) },
+        )
     }
 }
 
@@ -518,6 +579,7 @@ impl PyCache {
     }
 
     /// Set a value with optional TTL in seconds.
+    #[pyo3(signature = (key, value, ttl_seconds = None))]
     fn set<'py>(
         &'py self,
         py: Python<'py>,

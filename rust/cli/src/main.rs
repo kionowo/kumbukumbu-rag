@@ -1,18 +1,20 @@
 use clap::{Parser, Subcommand};
-use std::collections::hash_map::DefaultHasher;
 use std::collections::HashMap;
 use std::fs;
-use std::hash::{Hash, Hasher};
-use std::io::{self, BufRead};
-use std::path::PathBuf;
+use std::io::{self, BufRead, Write};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::runtime::Runtime;
 use tokio::sync::Mutex;
 
 // Core imports
+use kumbukumbu_rag_core::embeddings::{
+    bow_embed, build_embedder, embedding_selection, BowEmbeddingProvider, BOW_DIMENSION,
+};
 use kumbukumbu_rag_core::{
-    Chunker, FixedSizeChunker, InMemoryVectorStore, VectorStore as VectorStoreTrait,
+    Backend, Chunker, EmbeddingProvider, FixedSizeChunker, InMemoryVectorStore, Purpose,
+    VectorStore as VectorStoreTrait,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -47,6 +49,9 @@ struct Cli {
 struct StoreSnapshot {
     dimension: usize,
     next_id: u64,
+    /// What made the vectors. Absent up to 0.1.0, whose vectors meant nothing.
+    #[serde(default)]
+    embedder: Option<String>,
     entries: Vec<StoreEntry>,
 }
 
@@ -61,35 +66,61 @@ fn snapshot_path(dir: &std::path::Path) -> PathBuf {
     dir.join("kumbukumbu_store.json")
 }
 
-/// Save the current vector store to disk.
-fn save_store(store: &CliVectorStore, dir: &std::path::Path) -> Result<(), String> {
+/// Save the current vector store to disk. The file is replaced in one step: a
+/// save that fails or is interrupted leaves the previous one.
+fn save_store(store: &CliVectorStore, dir: &Path) -> Result<(), String> {
     fs::create_dir_all(dir).map_err(|e| format!("Cannot create store dir: {}", e))?;
-    let snap = store.snapshot();
-    let json =
-        serde_json::to_string_pretty(&snap).map_err(|e| format!("Serialization error: {}", e))?;
-    fs::write(snapshot_path(dir), json).map_err(|e| format!("Cannot write store file: {}", e))?;
-    Ok(())
+    let path = snapshot_path(dir);
+    let partial = dir.join(format!("kumbukumbu_store.{}.tmp", std::process::id()));
+    let written = fs::File::create(&partial).and_then(|file| {
+        let mut out = io::BufWriter::new(file);
+        serde_json::to_writer(&mut out, &store.snapshot())?;
+        out.flush()?;
+        out.get_ref().sync_all()?;
+        fs::rename(&partial, &path)
+    });
+    written.map_err(|e| {
+        let _ = fs::remove_file(&partial);
+        format!("Cannot write {}: {}", path.display(), e)
+    })
 }
 
-/// Load a vector store from disk (returns None if file does not exist).
+/// Load a vector store from disk (an empty one if there is no file).
 async fn load_store(
-    dir: &std::path::Path,
-    chunk_size: usize,
-    overlap: usize,
+    dir: &Path,
+    embedder: Arc<dyn EmbeddingProvider>,
 ) -> Result<CliVectorStore, String> {
     let path = snapshot_path(dir);
+    let mut cli_store = CliVectorStore::with_embedder(embedder)?;
     if !path.exists() {
-        return CliVectorStore::new(chunk_size, overlap);
+        return Ok(cli_store);
     }
     let json = fs::read_to_string(&path).map_err(|e| format!("Cannot read store file: {}", e))?;
-    let snap: StoreSnapshot =
-        serde_json::from_str(&json).map_err(|e| format!("Cannot parse store file: {}", e))?;
+    let snap: StoreSnapshot = serde_json::from_str(&json)
+        .map_err(|e| format!("Cannot parse {}: {}", path.display(), e))?;
 
-    let mut cli_store = CliVectorStore::new(chunk_size, overlap)?;
+    let running = cli_store.recipe();
+    let mut entries = snap.entries;
+    match snap.embedder {
+        Some(stored) if stored != running => {
+            return Err(format!(
+                "{} was built with {stored} and this is {running}: their vectors cannot be \
+                 compared. Use the same embedding settings, or another store.",
+                dir.display()
+            ));
+        }
+        Some(_) => {}
+        None => {
+            // A store of 0.1.0: its text is good, its vectors are not.
+            let texts: Vec<String> = entries.iter().map(StoreEntry::text).collect();
+            let vectors = cli_store.embed(&texts, Purpose::Document).await?;
+            for (entry, vector) in entries.iter_mut().zip(vectors) {
+                entry.vector = vector;
+            }
+        }
+    }
     cli_store.next_id = snap.next_id;
-    // Rebuild the in-memory vector store from the snapshot
-    cli_store.store = InMemoryVectorStore::new(snap.dimension);
-    for entry in snap.entries {
+    for entry in entries {
         cli_store
             .store
             .upsert(entry.id, entry.vector, entry.metadata)
@@ -97,6 +128,39 @@ async fn load_store(
             .map_err(|e| format!("Failed to restore vector {}: {}", entry.id, e))?;
     }
     Ok(cli_store)
+}
+
+impl StoreEntry {
+    fn text(&self) -> String {
+        self.metadata
+            .as_ref()
+            .and_then(|m| m.get("text"))
+            .and_then(|t| t.as_str())
+            .unwrap_or_default()
+            .to_string()
+    }
+}
+
+/// The embedder the environment asks for, by the server's own rules. Asked for
+/// nothing and with no model at hand, it matches words, and says so.
+fn choose_embedder() -> Result<Arc<dyn EmbeddingProvider>, String> {
+    let read = |var: &str| std::env::var(var).ok().filter(|v| !v.trim().is_empty());
+    let Some(selection) = embedding_selection(&read).map_err(|e| e.to_string())? else {
+        return Ok(Arc::new(BowEmbeddingProvider));
+    };
+    let asked = read("KUMBUKUMBU_RAG_EMBEDDING_PROVIDER").is_some()
+        || read("KUMBUKUMBU_RAG_EMBEDDING_MODEL_PATH").is_some();
+    if !asked
+        && selection.backend == Backend::Local
+        && !selection.local.model_dir.join("model.onnx").exists()
+    {
+        eprintln!(
+            "ℹ️  No embedding model: this matches words, not meaning. Set \
+             KUMBUKUMBU_RAG_EMBEDDING_MODEL_PATH or KUMBUKUMBU_RAG_EMBEDDING_PROVIDER to use one."
+        );
+        return Ok(Arc::new(BowEmbeddingProvider));
+    }
+    build_embedder(&selection).map_err(|e| format!("Embedding model: {e}"))
 }
 
 #[derive(Subcommand, Debug)]
@@ -189,75 +253,81 @@ struct BenchmarkArgs {
 
 #[derive(Parser, Debug)]
 struct InteractiveArgs {
-    /// Store type (in-memory or path)
+    /// Store directory, when --store-path is not given ("memory" keeps nothing)
     #[arg(value_name = "STORE", default_value = "memory")]
     store: String,
 
-    /// Embedding dimension
-    #[arg(short = 'd', long, default_value = "768")]
-    dimension: usize,
+    /// No effect: the dimension is the embedding model's
+    #[arg(short = 'd', long, hide = true)]
+    dimension: Option<usize>,
 }
 
-/// DummyEmbedder: Simple hash-based embedding for demo purposes
-struct DummyEmbedder;
-
-impl DummyEmbedder {
-    /// Generate a deterministic embedding from text using hash
-    fn embed_text(&self, text: &str) -> Vec<f32> {
-        let mut hasher = DefaultHasher::new();
-        text.hash(&mut hasher);
-        let hash_value = hasher.finish() as f32;
-
-        // Create 768-dim vector seeded by hash
-        let mut embedding = vec![0.0_f32; 768];
-        let seed = hash_value / (u64::MAX as f32);
-
-        for (i, elem) in embedding.iter_mut().enumerate() {
-            let hash_i = ((seed * (i as f32 + 1.0)) * 2654435761.0).fract();
-            *elem = (hash_i * 2.0) - 1.0; // Range [-1, 1]
-        }
-
-        // Normalize to unit vector for cosine similarity
-        let norm: f32 = embedding.iter().map(|x| x * x).sum::<f32>().sqrt();
-        if norm > 0.0 {
-            for elem in &mut embedding {
-                *elem /= norm;
-            }
-        }
-
-        embedding
-    }
-}
+/// Texts sent to the embedder at once.
+const EMBED_BATCH: usize = 32;
 
 /// Wrapper around core VectorStore for async operations
 struct CliVectorStore {
     store: InMemoryVectorStore,
     chunker: FixedSizeChunker,
-    embedder: DummyEmbedder,
+    embedder: Arc<dyn EmbeddingProvider>,
     next_id: u64,
 }
 
+fn chunker(chunk_size: usize, overlap: usize) -> Result<FixedSizeChunker, String> {
+    FixedSizeChunker::new(chunk_size, overlap).map_err(|e| {
+        format!("Invalid chunking config (chunk_size {chunk_size}, overlap {overlap}): {e}")
+    })
+}
+
 impl CliVectorStore {
-    fn new(chunk_size: usize, overlap: usize) -> Result<Self, String> {
-        // Validate overlap before constructing the chunker: overlap must be
-        // strictly less than chunk_size (the FixedSizeChunker validation rule).
-        if overlap >= chunk_size {
-            return Err(format!(
-                "Invalid chunking config: overlap ({}) must be less than chunk_size ({})",
-                overlap, chunk_size
-            ));
-        }
-        let chunker = FixedSizeChunker::new(chunk_size, overlap)
-            .map_err(|e| format!("Invalid chunking config: {}", e))?;
+    fn with_embedder(embedder: Arc<dyn EmbeddingProvider>) -> Result<Self, String> {
         Ok(Self {
-            store: InMemoryVectorStore::new(768), // Default dimension
-            chunker,
-            embedder: DummyEmbedder,
+            store: InMemoryVectorStore::new(embedder.dims()),
+            chunker: chunker(256, 50)?,
+            embedder,
             next_id: 1,
         })
     }
 
-    /// Ingest document by chunking and storing with embeddings
+    #[cfg(test)]
+    fn new(chunk_size: usize, overlap: usize) -> Result<Self, String> {
+        let mut store = Self::with_embedder(Arc::new(BowEmbeddingProvider))?;
+        store.chunker = chunker(chunk_size, overlap)?;
+        Ok(store)
+    }
+
+    /// What makes the vectors, as the store file records it.
+    fn recipe(&self) -> String {
+        format!("{}/{}", self.embedder.name(), self.embedder.dims())
+    }
+
+    async fn embed(&self, texts: &[String], purpose: Purpose) -> Result<Vec<Vec<f32>>, String> {
+        let mut vectors = Vec::with_capacity(texts.len());
+        for batch in texts.chunks(EMBED_BATCH) {
+            // Bag-of-words takes "flour," and "flour" for two words.
+            let batch = if self.embedder.name() == BowEmbeddingProvider.name() {
+                batch.iter().map(|t| bare_words(t)).collect()
+            } else {
+                batch.to_vec()
+            };
+            let made = self
+                .embedder
+                .embed_for(&batch, purpose)
+                .await
+                .map_err(|e| format!("Embedding failed: {e}"))?;
+            if made.len() != batch.len() {
+                return Err(format!(
+                    "Embedding failed: {} vectors for {} texts",
+                    made.len(),
+                    batch.len()
+                ));
+            }
+            vectors.extend(made);
+        }
+        Ok(vectors)
+    }
+
+    /// Chunk and store a document, in place of what was stored from it before.
     async fn ingest_document(
         &mut self,
         doc_id: String,
@@ -268,12 +338,22 @@ impl CliVectorStore {
             .chunker
             .chunk_text(&text)
             .map_err(|e| format!("Chunking error: {}", e))?;
+        let texts: Vec<String> = chunks.iter().map(|c| c.text.clone()).collect();
+        let vectors = self.embed(&texts, Purpose::Document).await?;
 
-        let mut chunk_count = 0;
-        for chunk in chunks {
-            // Generate embedding from chunk text using DummyEmbedder
-            let embedding = self.embedder.embed_text(&chunk.text);
+        let source = metadata.get("source").map(|s| json!(s));
+        for (id, _, stored) in self.store.entries() {
+            let stored = stored.unwrap_or_default();
+            // The source, for what 0.1.0 stored under another id.
+            if stored["doc_id"] == json!(doc_id)
+                || source.as_ref().is_some_and(|s| stored["source"] == *s)
+            {
+                self.store.delete(id).await.map_err(|e| e.to_string())?;
+            }
+        }
 
+        let chunk_count = chunks.len();
+        for (chunk, vector) in chunks.into_iter().zip(vectors) {
             let mut chunk_metadata = json!({
                 "doc_id": doc_id,
                 "chunk_index": chunk.chunk_index,
@@ -287,11 +367,10 @@ impl CliVectorStore {
             }
 
             self.store
-                .upsert(self.next_id, embedding, Some(chunk_metadata))
+                .upsert(self.next_id, vector, Some(chunk_metadata))
                 .await
                 .map_err(|e| format!("Upsert failed: {}", e))?;
             self.next_id += 1;
-            chunk_count += 1;
         }
 
         Ok(chunk_count)
@@ -305,7 +384,10 @@ impl CliVectorStore {
         threshold: Option<f32>,
     ) -> Result<Vec<SearchResult>, String> {
         // Generate embedding for query
-        let query_embedding = self.embedder.embed_text(query);
+        let query_embedding = self
+            .embed(&[query.to_string()], Purpose::Query)
+            .await?
+            .remove(0);
 
         // Search in core's vector store with threshold
         let core_results = self
@@ -384,95 +466,143 @@ impl CliVectorStore {
         StoreSnapshot {
             dimension: self.store.dimension(),
             next_id: self.next_id,
+            embedder: Some(self.recipe()),
             entries,
         }
     }
 }
 
+/// `text` in lower case, without the punctuation around its words.
+fn bare_words(text: &str) -> String {
+    text.split_whitespace()
+        .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric() && c != '#' && c != '+'))
+        .filter(|w| !w.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 fn main() {
     let cli = Cli::parse();
 
-    // Configure logging
-    match cli.verbose {
-        0 => std::env::set_var("RUST_LOG", "warn"),
-        1 => std::env::set_var("RUST_LOG", "info"),
-        2 => std::env::set_var("RUST_LOG", "debug"),
-        _ => std::env::set_var("RUST_LOG", "trace"),
-    }
-
-    tracing_subscriber::fmt::init();
+    // -v decides, else RUST_LOG, else warnings. On stderr, like every message
+    // that is not the answer.
+    let level = match cli.verbose {
+        0 => std::env::var("RUST_LOG").unwrap_or_else(|_| "warn".to_string()),
+        1 => "info".to_string(),
+        2 => "debug".to_string(),
+        _ => "trace".to_string(),
+    };
+    tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::new(level))
+        .with_writer(io::stderr)
+        .init();
 
     // Create runtime for async operations
     let rt = Runtime::new().expect("Failed to create tokio runtime");
-
-    // Create or load shared vector store
-    let store_path = cli.store_path.clone();
-    let store = if let Some(ref dir) = store_path {
-        let loaded = rt
-            .block_on(load_store(dir, 256, 50))
-            .expect("Failed to load persistent store");
-        // On stderr: stdout carries the answer, which `search -f json` pipes on.
-        eprintln!("📂 Loaded persistent store from {}", dir.display());
-        Arc::new(Mutex::new(loaded))
-    } else {
-        Arc::new(Mutex::new(
-            CliVectorStore::new(256, 50).expect("Failed to initialize vector store"),
-        ))
-    };
-
-    match cli.command {
-        Commands::Ingest(args) => {
-            if let Err(e) = rt.block_on(handle_ingest(args, store.clone())) {
-                eprintln!("❌ Ingest error: {}", e);
-                std::process::exit(1);
-            }
-            // Persist store after ingestion
-            if let Some(ref dir) = store_path {
-                let guard = rt.block_on(store.lock());
-                if let Err(e) = save_store(&guard, dir) {
-                    eprintln!("⚠️  Failed to save store: {}", e);
-                } else {
-                    println!("💾 Store saved to {}", dir.display());
-                }
-            }
-        }
-        Commands::Search(args) => {
-            if let Err(e) = rt.block_on(handle_search(args, store.clone())) {
-                eprintln!("❌ Search error: {}", e);
-                std::process::exit(1);
-            }
-        }
-        Commands::Benchmark(args) => {
-            if let Err(e) = rt.block_on(handle_benchmark(args)) {
-                eprintln!("❌ Benchmark error: {}", e);
-                std::process::exit(1);
-            }
-        }
-        Commands::Interactive(args) => {
-            if let Err(e) = rt.block_on(handle_interactive(args, store.clone())) {
-                eprintln!("❌ Interactive error: {}", e);
-                std::process::exit(1);
-            }
-            // Persist store after interactive session
-            if let Some(ref dir) = store_path {
-                let guard = rt.block_on(store.lock());
-                if let Err(e) = save_store(&guard, dir) {
-                    eprintln!("⚠️  Failed to save store: {}", e);
-                } else {
-                    println!("💾 Store saved to {}", dir.display());
-                }
-            }
-        }
-        Commands::Info => {
-            if let Err(e) = rt.block_on(handle_info(store.clone())) {
-                eprintln!("❌ Info error: {}", e);
-                std::process::exit(1);
-            }
-        }
+    if let Err(e) = rt.block_on(run(cli)) {
+        eprintln!("❌ {e}");
+        std::process::exit(1);
     }
 }
 
-async fn handle_ingest(args: IngestArgs, store: Arc<Mutex<CliVectorStore>>) -> Result<(), String> {
+async fn run(cli: Cli) -> Result<(), String> {
+    if let Commands::Benchmark(args) = cli.command {
+        return handle_benchmark(args)
+            .await
+            .map_err(|e| format!("Benchmark error: {e}"));
+    }
+
+    let mut store_path = cli.store_path;
+    if let Commands::Interactive(args) = &cli.command {
+        if store_path.is_none() && args.store != "memory" {
+            store_path = Some(PathBuf::from(&args.store));
+        }
+    }
+
+    // Create or load shared vector store
+    let embedder = choose_embedder()?;
+    let store = if let Some(dir) = &store_path {
+        let loaded = load_store(dir, embedder)
+            .await
+            .map_err(|e| format!("Store error: {e}"))?;
+        // On stderr: stdout carries the answer, which `search -f json` pipes on.
+        eprintln!("📂 Loaded persistent store from {}", dir.display());
+        loaded
+    } else {
+        CliVectorStore::with_embedder(embedder)?
+    };
+    let store = Arc::new(Mutex::new(store));
+
+    let changed = match cli.command {
+        Commands::Ingest(args) => {
+            let dry_run = args.dry_run;
+            let skipped = handle_ingest(args, store.clone())
+                .await
+                .map_err(|e| format!("Ingest error: {e}"))?;
+            if dry_run {
+                return Ok(());
+            }
+            Some(skipped)
+        }
+        Commands::Search(args) => {
+            handle_search(args, store.clone())
+                .await
+                .map_err(|e| format!("Search error: {e}"))?;
+            None
+        }
+        Commands::Interactive(_) => handle_interactive(store.clone(), store_path.as_deref())
+            .await
+            .map(|()| None)
+            .map_err(|e| format!("Interactive error: {e}"))?,
+        Commands::Info => {
+            handle_info(store.clone()).await?;
+            None
+        }
+        Commands::Benchmark(_) => unreachable!("handled above"),
+    };
+
+    if let Some(skipped) = changed {
+        save(&store, store_path.as_deref()).await?;
+        if skipped > 0 {
+            return Err(format!("{skipped} file(s) could not be ingested"));
+        }
+    }
+    Ok(())
+}
+
+/// Save the store, if it has a directory to be saved in.
+async fn save(store: &Mutex<CliVectorStore>, dir: Option<&Path>) -> Result<(), String> {
+    if let Some(dir) = dir {
+        save_store(&*store.lock().await, dir)?;
+        println!("💾 Store saved to {}", dir.display());
+    }
+    Ok(())
+}
+
+/// Ingest one file; its chunk count and its size in bytes.
+async fn ingest_file(store: &Mutex<CliVectorStore>, path: &Path) -> Result<(usize, usize), String> {
+    let content =
+        fs::read_to_string(path).map_err(|e| format!("Cannot read {}: {}", path.display(), e))?;
+    let size = content.len();
+    // One id per file, wherever the command is run from.
+    let doc_id = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let metadata = HashMap::from([
+        ("source".to_string(), path.to_string_lossy().to_string()),
+        ("file_size".to_string(), size.to_string()),
+    ]);
+    let chunks = store
+        .lock()
+        .await
+        .ingest_document(doc_id.to_string_lossy().to_string(), content, metadata)
+        .await?;
+    Ok((chunks, size))
+}
+
+/// Ingest the files, and say how many could not be.
+async fn handle_ingest(
+    args: IngestArgs,
+    store: Arc<Mutex<CliVectorStore>>,
+) -> Result<usize, String> {
     println!("\n📚 Document Ingestion");
     println!("═══════════════════════════════════════════════════════════");
 
@@ -480,59 +610,45 @@ async fn handle_ingest(args: IngestArgs, store: Arc<Mutex<CliVectorStore>>) -> R
     if !path.exists() {
         return Err(format!("Path does not exist: {}", path.display()));
     }
+    store.lock().await.chunker = chunker(args.chunk_size, args.overlap)?;
 
     let files = collect_files(path, args.recursive, &args.extensions)?;
     println!("\n📁 Found {} file(s) to process", files.len());
 
     let mut total_size: u64 = 0;
     let mut total_chunks = 0;
+    let mut skipped = 0;
 
     for file_path in &files {
-        let content = fs::read_to_string(file_path)
-            .map_err(|e| format!("Cannot read {}: {}", file_path.display(), e))?;
-
-        total_size += content.len() as u64;
-
-        if !args.dry_run {
-            // Ingest document using core's VectorStore
-            let doc_id = format!(
-                "{}_{}",
-                file_path.file_stem().unwrap_or_default().to_string_lossy(),
-                total_size
-            );
-            let mut metadata = HashMap::new();
-            metadata.insert(
-                "source".to_string(),
-                file_path.to_string_lossy().to_string(),
-            );
-            metadata.insert("file_size".to_string(), content.len().to_string());
-
-            let content_len = content.len();
-            let chunk_count = {
-                let mut store_guard = store.lock().await;
-                store_guard
-                    .ingest_document(doc_id, content, metadata)
-                    .await?
-            };
-            total_chunks += chunk_count;
-
-            println!(
-                "  ✓ {}: {} bytes → {} chunks",
-                file_path.display(),
-                content_len,
-                chunk_count
-            );
-        } else {
-            println!(
-                "  [DRY RUN] {}: {} bytes",
-                file_path.display(),
-                content.len()
-            );
+        if args.dry_run {
+            let size = fs::metadata(file_path).map(|m| m.len()).unwrap_or(0);
+            total_size += size;
+            println!("  [DRY RUN] {}: {} bytes", file_path.display(), size);
+            continue;
+        }
+        match ingest_file(&store, file_path).await {
+            Ok((chunks, size)) => {
+                total_size += size as u64;
+                total_chunks += chunks;
+                println!(
+                    "  ✓ {}: {} bytes → {} chunks",
+                    file_path.display(),
+                    size,
+                    chunks
+                );
+            }
+            Err(e) => {
+                skipped += 1;
+                eprintln!("  ✗ {e}");
+            }
         }
     }
 
     println!("\n📊 Summary:");
     println!("  Total files: {}", files.len());
+    if skipped > 0 {
+        println!("  Not ingested: {skipped}");
+    }
     println!("  Total size: {} KB", total_size / 1024);
     println!("  Total chunks: {}", total_chunks);
     println!(
@@ -544,11 +660,11 @@ async fn handle_ingest(args: IngestArgs, store: Arc<Mutex<CliVectorStore>>) -> R
         }
     );
 
-    if !args.dry_run {
-        println!("\n✅ Ingestion completed successfully (using core::FixedSizeChunker)");
+    if !args.dry_run && skipped == 0 {
+        println!("\n✅ Ingestion completed successfully");
     }
 
-    Ok(())
+    Ok(skipped)
 }
 
 async fn handle_search(args: SearchArgs, store: Arc<Mutex<CliVectorStore>>) -> Result<(), String> {
@@ -639,16 +755,15 @@ async fn handle_benchmark(args: BenchmarkArgs) -> Result<(), String> {
 
     // Vector store benchmark
     println!("\n🔍 Vector Store Performance (InMemoryVectorStore):");
-    let store = InMemoryVectorStore::new(768);
-    let embedder = DummyEmbedder;
-    let vector_dimension = 768u64;
+    let store = InMemoryVectorStore::new(BOW_DIMENSION);
+    let vector_dimension = BOW_DIMENSION as u64;
 
     // Benchmark upsert operations
     println!("  Upserting {} vectors with embeddings...", args.queries);
     let start = Instant::now();
     for i in 0..args.queries {
         let text = format!("sample document {}", i);
-        let embedding = embedder.embed_text(&text);
+        let embedding = bow_embed(&text);
         store
             .upsert(i as u64, embedding, None)
             .await
@@ -666,7 +781,7 @@ async fn handle_benchmark(args: BenchmarkArgs) -> Result<(), String> {
     let start = Instant::now();
     for i in 0..args.queries {
         let query = format!("search query {}", i);
-        let query_embedding = embedder.embed_text(&query);
+        let query_embedding = bow_embed(&query);
         let _ = store
             .search(&query_embedding, 5)
             .await
@@ -715,14 +830,16 @@ async fn handle_benchmark(args: BenchmarkArgs) -> Result<(), String> {
 }
 
 async fn handle_interactive(
-    args: InteractiveArgs,
     store: Arc<Mutex<CliVectorStore>>,
+    dir: Option<&Path>,
 ) -> Result<(), String> {
+    let place = dir.map_or("memory".to_string(), |d| d.display().to_string());
+    let dimension = store.lock().await.store.dimension();
     println!("\n╔════════════════════════════════════════════════════════════╗");
     println!("║       Kumbukumbu RAG - Interactive Search Mode             ║");
     println!("╚════════════════════════════════════════════════════════════╝");
-    println!("\nStore: {}", args.store);
-    println!("Embedding Dimension: {}", args.dimension);
+    println!("\nStore: {place}");
+    println!("Embedding Dimension: {dimension}");
     println!("\nType 'help' for available commands, 'exit' to quit\n");
 
     let stdin = io::stdin();
@@ -743,13 +860,13 @@ async fn handle_interactive(
                     println!("Usage: search <query> [k]");
                     continue;
                 }
-                let query = parts[1..].join(" ");
-                let k = parts
-                    .last()
-                    .and_then(|s| s.parse::<usize>().ok())
-                    .unwrap_or(5);
+                // A last word that is a number is k, unless it is all there is.
+                let (words, k) = match parts[parts.len() - 1].parse::<usize>() {
+                    Ok(k) if parts.len() > 2 => (&parts[1..parts.len() - 1], k),
+                    _ => (&parts[1..], 5),
+                };
+                let query = words.join(" ");
 
-                // Perform real search using DummyEmbedder
                 let search_result = {
                     let store_guard = store.lock().await;
                     store_guard.search(&query, k, None).await
@@ -785,8 +902,14 @@ async fn handle_interactive(
                     println!("Usage: ingest <file>");
                     continue;
                 }
-                println!("\nInteractive ingest not yet implemented in async context.");
-                println!("Use the main 'ingest' command from CLI instead.\n");
+                let path = input[parts[0].len()..].trim();
+                match ingest_file(&store, Path::new(path)).await {
+                    Ok((chunks, _)) => {
+                        println!("  ✓ Ingested {chunks} chunks from {path}\n");
+                        save(&store, dir).await?;
+                    }
+                    Err(e) => println!("  ❌ {e}\n"),
+                }
             }
             Some("info") | Some("status") => {
                 // Get actual vector count from store
@@ -796,11 +919,11 @@ async fn handle_interactive(
                 };
 
                 println!("\nStore Info:");
-                println!("  Type: {}", args.store);
-                println!("  Dimension: {}", args.dimension);
+                println!("  Type: {place}");
+                println!("  Dimension: {dimension}");
                 println!("  Vectors: {}", count);
                 if count > 0 {
-                    let heap_estimate_mb = estimate_heap_size(count, args.dimension as u64);
+                    let heap_estimate_mb = estimate_heap_size(count, dimension as u64);
                     println!("  Heap estimate: {:.2} MB", heap_estimate_mb);
                 }
                 println!("  Status: Running\n");
@@ -835,7 +958,7 @@ async fn handle_info(store: Arc<Mutex<CliVectorStore>>) -> Result<(), String> {
     println!("\n📦 Application:");
     println!("  Name: kumbukumbu-rag");
     println!("  Version: {}", env!("CARGO_PKG_VERSION"));
-    println!("  Type: CLI Tool & REST API");
+    println!("  Type: CLI Tool");
 
     println!("\n💻 System:");
     println!("  OS: {}", std::env::consts::OS);
@@ -848,21 +971,21 @@ async fn handle_info(store: Arc<Mutex<CliVectorStore>>) -> Result<(), String> {
     println!("  ✓ Interactive REPL Mode");
     println!("  ✓ Performance Benchmarking");
     println!("  ✓ Memory Profiling");
-    println!("  ✓ REST API Server");
-    println!("  ✓ Health Checks & Metrics");
 
     // Get live store statistics
-    let vector_count = {
-        let store_guard = store.lock().await;
-        store_guard.count().await.unwrap_or(0)
+    let (vector_count, recipe, dimension) = {
+        let guard = store.lock().await;
+        let count = guard.count().await.unwrap_or(0);
+        (count, guard.recipe(), guard.store.dimension())
     };
 
     println!("\n📊 Vector Store:");
     println!("  Type: In-Memory");
     println!("  Vectors: {}", vector_count);
-    println!("  Dimension: 768");
+    println!("  Embeddings: {recipe}");
+    println!("  Dimension: {dimension}");
     if vector_count > 0 {
-        let heap_estimate_mb = estimate_heap_size(vector_count, 768);
+        let heap_estimate_mb = estimate_heap_size(vector_count, dimension as u64);
         println!("  Heap estimate: {:.2} MB", heap_estimate_mb);
     }
     println!("  Status: Running");
@@ -886,7 +1009,10 @@ fn collect_files(
     extensions: &str,
 ) -> Result<Vec<PathBuf>, String> {
     let mut files = Vec::new();
-    let exts: Vec<&str> = extensions.split(',').collect();
+    let exts: Vec<&str> = extensions
+        .split(',')
+        .map(|e| e.trim().trim_start_matches('.'))
+        .collect();
 
     if path.is_file() {
         files.push(path.clone());
@@ -904,8 +1030,11 @@ fn collect_files_recursive(
     extensions: &[&str],
     files: &mut Vec<PathBuf>,
 ) -> Result<(), String> {
-    for entry in fs::read_dir(dir).map_err(|e| e.to_string())? {
-        let entry = entry.map_err(|e| e.to_string())?;
+    let mut entries = fs::read_dir(dir)
+        .and_then(|entries| entries.collect::<Result<Vec<_>, _>>())
+        .map_err(|e| format!("{}: {}", dir.display(), e))?;
+    entries.sort_by_key(|entry| entry.path());
+    for entry in entries {
         let path = entry.path();
 
         if path.is_file() {
@@ -915,17 +1044,14 @@ fn collect_files_recursive(
                     files.push(path);
                 }
             }
-        } else if path.is_dir() && recursive {
+        } else if recursive && entry.file_type().is_ok_and(|t| t.is_dir()) {
+            // A link to a directory is not followed: it can lead back up here.
             collect_files_recursive(&path, recursive, extensions, files)?;
         }
     }
 
     Ok(())
 }
-
-// Note: Removed old mock implementations - now using core:
-// - core::FixedSizeChunker provides real UTF-8 safe chunking
-// - core::retrieval distance metrics provide cosine/dot/l2 similarity
 
 /// Truncate text to a maximum number of Unicode characters (UTF-8-safe).
 /// Delegates to the shared implementation in `kumbukumbu_rag_core`.
@@ -1305,15 +1431,15 @@ mod tests {
         // Take a snapshot
         let snapshot = store.snapshot();
         assert_eq!(snapshot.entries.len(), chunk_count);
-        assert_eq!(snapshot.dimension, 768);
+        assert_eq!(snapshot.dimension, BOW_DIMENSION);
         assert_eq!(snapshot.next_id, store.next_id);
 
         // Verify snapshot entries have vectors and metadata
         for entry in &snapshot.entries {
             assert_eq!(
                 entry.vector.len(),
-                768,
-                "Each vector should have 768 dimensions"
+                BOW_DIMENSION,
+                "Each vector should have the embedder's dimension"
             );
             let meta = entry.metadata.as_ref().expect("Entry should have metadata");
             assert_eq!(

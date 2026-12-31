@@ -12,8 +12,20 @@ From a clone of the repository, with a Rust toolchain:
 cargo build --manifest-path rust/Cargo.toml --release -p kumbukumbu-rag-cli
 ```
 
-The binary is `rust/target/release/kumbukumbu-rag`. Each release will also carry
-it, built for Linux, macOS and Windows.
+The binary is `rust/target/release/kumbukumbu-rag`. Each
+[release](https://github.com/kionowo/kumbukumbu-rag/releases) also carries it,
+built for Linux, macOS and Windows.
+
+## Embeddings
+
+The CLI takes the server's settings: `KUMBUKUMBU_RAG_EMBEDDING_PROVIDER` (local,
+openai, google, mistral, voyage…), `KUMBUKUMBU_RAG_EMBEDDING_MODEL_PATH` for a
+local ONNX model, and the others of [the deployment guide](../docs/DEPLOYMENT-GUIDE.md).
+With none of them set and no model in `./models/embedding`, it matches the words of
+the query, not its meaning, and says so on stderr.
+
+A store remembers what made its vectors and is refused with anything else. One
+made by 0.1.0 is converted when it is opened.
 
 ## Global Options
 
@@ -61,6 +73,10 @@ kumbukumbu-rag [--store-path <DIR>] ingest [OPTIONS] <PATH>
 - `-e, --extensions <EXT>` - File extensions to include, comma-separated (default: txt,md,json)
 - `--dry-run` - Show what would be ingested without actually ingesting
 - `-v, --verbose` - Increase verbosity level (can be used multiple times)
+
+A file ingested again replaces what was stored from it. One that cannot be read
+is named, the others are kept, and the command ends with an error. Links to
+directories are not followed.
 
 #### Examples
 
@@ -260,10 +276,9 @@ kumbukumbu-rag interactive [OPTIONS] [STORE]
 ```
 
 #### Arguments
-- `[STORE]` - Store type: "memory" or file path (default: memory)
+- `[STORE]` - Store directory, as `--store-path`; "memory", the default, keeps nothing
 
 #### Options
-- `-d, --dimension <DIM>` - Embedding dimension (default: 768)
 - `-v, --verbose` - Increase verbosity level
 
 #### Examples
@@ -273,9 +288,9 @@ kumbukumbu-rag interactive [OPTIONS] [STORE]
 kumbukumbu-rag interactive
 ```
 
-**Interactive mode with custom dimension:**
+**On a store directory:**
 ```bash
-kumbukumbu-rag interactive -d 1536
+kumbukumbu-rag interactive ./data
 ```
 
 #### Interactive Commands
@@ -307,7 +322,7 @@ kumbukumbu-rag> ingest documents/article.txt
 kumbukumbu-rag> info
 Store Info:
   Type: memory
-  Dimension: 768
+  Dimension: 384
   Status: Running
 
 kumbukumbu-rag> exit
@@ -334,7 +349,7 @@ kumbukumbu-rag info
 📦 Application:
   Name: kumbukumbu-rag
   Version: 0.1.1
-  Type: CLI Tool & REST API
+  Type: CLI Tool
 
 💻 System:
   OS: linux
@@ -347,8 +362,6 @@ kumbukumbu-rag info
   ✓ Interactive REPL Mode
   ✓ Performance Benchmarking
   ✓ Memory Profiling
-  ✓ REST API Server
-  ✓ Health Checks & Metrics
 
 📚 Commands:
   ingest      - Add documents to vector store
@@ -430,8 +443,8 @@ kumbukumbu-rag ingest /home/user/documents
 | Variable | Description |
 |---|---|
 | `KUMBUKUMBU_STORE_PATH` | Persistent store directory (equivalent to `--store-path`) |
-| `RUST_LOG` | Logging level (`warn`, `info`, `debug`, `trace`) |
-| `RAYON_NUM_THREADS` | Number of worker threads |
+| `RUST_LOG` | Logging level (`warn`, `info`, `debug`, `trace`), unless `-v` is given |
+| `KUMBUKUMBU_RAG_EMBEDDING_…` | The embedding model, see [Embeddings](#embeddings) |
 
 ```bash
 # Persistent store via env var

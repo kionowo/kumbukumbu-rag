@@ -12,6 +12,7 @@
 //! - |D| = document length
 //! - avgdl = average document length
 
+use super::similarity::higher_first;
 use lazy_static::lazy_static;
 use regex::Regex;
 use std::collections::{HashMap, HashSet};
@@ -115,14 +116,12 @@ impl BM25Index {
 
     /// Remove a document from the index
     pub fn remove_document(&mut self, id: u64) {
-        if let Some(text) = self.documents.remove(&id) {
+        if self.documents.remove(&id).is_some() {
             self.doc_count = self.doc_count.saturating_sub(1);
-
-            let doc_length = tokenize(&text).len() as u32;
-            self.total_length = self.total_length.saturating_sub(doc_length);
 
             // Remove from tokenized
             if let Some(tokens) = self.tokenized.remove(&id) {
+                self.total_length = self.total_length.saturating_sub(tokens.len() as u32);
                 // Update document frequencies (remove each unique term once)
                 let unique_terms: std::collections::HashSet<_> = tokens.into_iter().collect();
                 for term in unique_terms {
@@ -132,18 +131,8 @@ impl BM25Index {
                             self.doc_freqs.remove(&term);
                         }
                     }
+                    self.term_freqs.remove(&(id, term));
                 }
-            }
-
-            // Remove term frequencies for this doc
-            let keys_to_remove: Vec<_> = self
-                .term_freqs
-                .keys()
-                .filter(|(doc_id, _)| *doc_id == id)
-                .cloned()
-                .collect();
-            for key in keys_to_remove {
-                self.term_freqs.remove(&key);
             }
         }
     }
@@ -176,7 +165,7 @@ impl BM25Index {
             .collect();
 
         // Sort by score descending
-        scores.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        scores.sort_by(|a, b| higher_first(a.1, b.1).then(a.0.cmp(&b.0)));
 
         // Return top k results
         scores
@@ -274,6 +263,20 @@ fn tokenize(text: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_removed_document_leaves_nothing_behind() {
+        let mut index = BM25Index::new();
+        index.index_document(1, "bread and butter and bread");
+        index.index_document(2, "rust and steel");
+        index.remove_document(1);
+        let mut alone = BM25Index::new();
+        alone.index_document(2, "rust and steel");
+        assert_eq!(index.term_freqs, alone.term_freqs);
+        assert_eq!(index.doc_freqs, alone.doc_freqs);
+        assert_eq!(index.total_length, alone.total_length);
+        assert!(index.search("bread", 5).is_empty());
+    }
 
     #[test]
     fn test_bm25_basic() {

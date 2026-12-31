@@ -2,7 +2,21 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, Optional, Tuple
 
-from pydantic import BaseModel
+# The high-level API is Python, typed where it is written.
+from .rag.enterprise_cache import EnterpriseCache as EnterpriseCache
+from .rag_service import ChunkingSettings as ChunkingSettings
+from .rag_service import DocumentInput as DocumentInput
+from .rag_service import DocumentProcessor as DocumentProcessor
+from .rag_service import EmbeddingConfig as EmbeddingConfig
+from .rag_service import QueryConfig as QueryConfig
+from .rag_service import QueryEngine as QueryEngine
+from .rag_service import QueryResult as QueryResult
+from .rag_service import RAGService as RAGService
+from .rag_service import RAGServiceConfig as RAGServiceConfig
+from .rag_service import RAGServiceError as RAGServiceError
+from .rag_service import VectorStoreAdapter as VectorStoreAdapter
+from .rag_service import VectorStoreBackend as VectorStoreBackend
+from .rag_service import VectorStoreConfig as VectorStoreConfig
 
 __version__: str
 __rust_version__: Optional[str]
@@ -39,12 +53,19 @@ class VectorStore:
     def backend(self) -> str: ...
     async def upsert(self, id: int, vector: List[float], metadata: Any | None = ...) -> None: ...
     async def delete(self, id: int) -> None: ...
-    async def search(self, query: List[float], k: int) -> List[SearchResult]: ...
+    async def search(
+        self, query: List[float], k: int, filter: Optional[Dict[str, Any]] = ...
+    ) -> List[SearchResult]: ...
+    def find_ids_by_metadata(self, key: str, value: Any) -> List[int]: ...
+    def find_ids(self, filter: Dict[str, Any]) -> List[int]: ...
+    def existing_ids(self, ids: List[int]) -> List[int]: ...
     async def count(self) -> int: ...
     async def clear(self) -> None: ...
 
 class EmbeddingProvider:
     def __init__(self, base_url: str, model: str, api_key: str, dims: int) -> None: ...
+    @staticmethod
+    def local(model_dir: str, dims: int = ..., max_seq_length: int = ...) -> EmbeddingProvider: ...
     @property
     def dims(self) -> int: ...
     @property
@@ -75,100 +96,3 @@ class Cache:
     async def invalidate(self, key: str) -> None: ...
     async def clear(self) -> None: ...
     def metrics(self) -> CacheMetrics: ...
-
-# High-level Python API
-
-class ChunkingSettings(BaseModel):
-    strategy: str
-    min_chunk_size: int
-    max_chunk_size: int
-    overlap: int
-    similarity_threshold: float
-
-class EmbeddingConfig(BaseModel):
-    base_url: str
-    model: str
-    api_key: Optional[str]
-    dims: int
-
-class VectorStoreBackend(str):
-    IN_MEMORY: str
-    QDRANT: str
-    PINECONE: str
-    WEAVIATE: str
-
-class VectorStoreConfig(BaseModel):
-    backend: VectorStoreBackend
-    dimension: int
-    metric: str
-    qdrant_url: Optional[str]
-    qdrant_api_key: Optional[str]
-    qdrant_collection: Optional[str]
-    index_name: Optional[str]
-    namespace: Optional[str]
-
-class QueryConfig(BaseModel):
-    default_k: int
-    score_threshold: Optional[float]
-    enable_rerank: bool
-
-class RAGServiceConfig(BaseModel):
-    chunking: ChunkingSettings
-    embedding: EmbeddingConfig
-    vectorstore: VectorStoreConfig
-    query: QueryConfig
-
-class DocumentInput(BaseModel):
-    id: str
-    text: str
-    metadata: Dict[str, Any]
-
-class QueryResult(BaseModel):
-    document_id: Optional[str]
-    chunk_id: str
-    text: str
-    score: float
-    metadata: Dict[str, Any]
-
-class VectorStoreAdapter:
-    backend: VectorStoreBackend
-    config: VectorStoreConfig
-
-    async def upsert_embeddings(
-        self,
-        ids: List[int],
-        vectors: List[List[float]],
-        metadatas: Optional[List[Dict[str, Any]]] = ...,
-    ) -> None: ...
-    async def search(self, query_vector: List[float], k: int) -> List[Any]: ...
-
-class DocumentProcessor:
-    async def ingest(self, documents: List[DocumentInput]) -> None: ...
-
-class QueryEngine:
-    async def query(
-        self,
-        text: str,
-        *,
-        k: Optional[int] = ...,
-        filters: Optional[Dict[str, Any]] = ...,
-    ) -> List[QueryResult]: ...
-
-class RAGServiceError(Exception): ...
-
-class RAGService:
-    def __init__(
-        self,
-        config: RAGServiceConfig,
-        *,
-        embedding_backend: Any | None = ...,
-        vectorstore_adapter: VectorStoreAdapter | None = ...,
-    ) -> None: ...
-    async def ingest(self, documents: List[DocumentInput | Dict[str, Any]]) -> None: ...
-    async def query(
-        self,
-        text: str,
-        *,
-        k: Optional[int] = ...,
-        filters: Optional[Dict[str, Any]] = ...,
-    ) -> List[QueryResult]: ...

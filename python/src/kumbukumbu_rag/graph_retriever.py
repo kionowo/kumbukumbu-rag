@@ -13,29 +13,29 @@ The design keeps dependencies optional:
 from __future__ import annotations
 
 import asyncio
-import os
 from concurrent.futures import ThreadPoolExecutor
 from enum import Enum
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Protocol, Sequence
 
-from pydantic import BaseModel, Field, PrivateAttr
+from pydantic import BaseModel, Field, PrivateAttr, field_validator
 
 from .rag.knowledge_graph import KnowledgeGraph
+from .rag_service import _positive_int_env
 
 # Bounded concurrency for the neighbor fan-out when a backend cannot batch
 # server-side. Prevents a large ``k`` from turning into an unbounded burst of
 # concurrent RPCs. Env-overridable.
-_NEIGHBOR_FANOUT_CONCURRENCY = int(os.environ.get("KUMBUKUMBU_RAG_GRAPH_NEIGHBOR_CONCURRENCY", "8"))
+_NEIGHBOR_FANOUT_CONCURRENCY = _positive_int_env(("KUMBUKUMBU_RAG_GRAPH_NEIGHBOR_CONCURRENCY",), 8)
 
 # HARD upper bound on traversal depth. A large variable-length path bound
 # (``[*1..N]``) can trigger explosive expansion on a dense graph, so depth is
 # capped both at the config boundary (Field le=) and again in
 # ``Neo4jGraphBackend._hop_bound`` before it reaches the Cypher string.
-_MAX_HOPS_CAP = int(os.environ.get("KUMBUKUMBU_RAG_GRAPH_MAX_HOPS", "3"))
+_MAX_HOPS_CAP = _positive_int_env(("KUMBUKUMBU_RAG_GRAPH_MAX_HOPS",), 3)
 
 # Cap on neighbors returned PER SOURCE node — enforced in-query (Cypher LIMIT)
 # before collection so result cardinality stays bounded on dense graphs.
-_DEFAULT_PER_SOURCE_LIMIT = int(os.environ.get("KUMBUKUMBU_RAG_GRAPH_NEIGHBOR_LIMIT", "100"))
+_DEFAULT_PER_SOURCE_LIMIT = _positive_int_env(("KUMBUKUMBU_RAG_GRAPH_NEIGHBOR_LIMIT",), 100)
 
 
 async def gather_neighbors(
@@ -90,7 +90,7 @@ except Exception:  # pragma: no cover - optional dependency
 try:  # Optional Neo4j support
     from neo4j import GraphDatabase  # type: ignore
 except Exception:  # pragma: no cover - optional dependency
-    GraphDatabase = None  # type: ignore[assignment]
+    GraphDatabase = None  # type: ignore[assignment,misc]
 
 if TYPE_CHECKING:  # pragma: no cover - type checking only
     from .rag_service import QueryResult, RAGService
@@ -272,14 +272,19 @@ class Neo4jGraphBackend(BaseModel):
     This is a thin, optional wrapper around the official Neo4j driver. It is
     designed for simple neighborhood exploration and does not attempt to
     expose the full Cypher surface.
+
+    ``scope`` holds the properties every node must have, the neighbors and the
+    nodes on the way included: ``{"tenant_id": "acme"}`` in a database several
+    tenants share, where one tenant's ``doc-1`` is otherwise the others' too.
     """
 
     uri: str
     user: str
-    password: str
+    password: str = Field(repr=False)
     database: Optional[str] = None
     label: str = "Document"
     id_property: str = "id"
+    scope: Dict[str, Any] = Field(default_factory=dict)
 
     # Constructed once in :meth:`model_post_init` and released in
     # :meth:`__del__`; never re-created per ``neighbors`` call.
@@ -298,6 +303,20 @@ class Neo4jGraphBackend(BaseModel):
             raise RuntimeError("neo4j driver is not installed; install it to use Neo4jGraphBackend.")
         self._driver_instance = GraphDatabase.driver(self.uri, auth=(self.user, self.password))
         self._executor = ThreadPoolExecutor(max_workers=1)
+
+    @field_validator("label", "id_property")
+    @classmethod
+    def _quotable(cls, name: str) -> str:
+        """Both are written into the query, between backquotes."""
+        if not name or "`" in name or "\\" in name:
+            raise ValueError(f"not a label or a property name: {name!r}")
+        return name
+
+    _IN_SCOPE = "WHERE all(x IN nodes(p) WHERE all(k IN keys($scope) WHERE x[k] = $scope[k])) "
+
+    def close(self) -> None:
+        """Release the driver and the thread. Safe to call repeatedly."""
+        self.__del__()
 
     @staticmethod
     def _hop_bound(max_hops: int) -> int:
@@ -330,13 +349,15 @@ class Neo4jGraphBackend(BaseModel):
         hops = self._hop_bound(max_hops)
         cap = self._neighbor_cap(per_source_limit)
         cypher = (
-            "MATCH (n:{label} {{{id_prop}: $id}})-[*1..{hops}]-(m) " "RETURN DISTINCT m AS node LIMIT $cap"
+            "MATCH p = (n:`{label}` {{`{id_prop}`: $id}})-[*1..{hops}]-(m) "
+            + self._IN_SCOPE
+            + "RETURN DISTINCT m AS node LIMIT $cap"
         ).format(label=self.label, id_prop=self.id_property, hops=hops)
 
         # Use sync driver in a thread; async driver wiring is overkill here.
         def _run_query() -> List[GraphNode]:
             with self._driver_instance.session(database=self.database) as session:  # type: ignore[arg-type]
-                records = session.run(cypher, id=node_id, cap=cap)
+                records = session.run(cypher, id=node_id, cap=cap, scope=self.scope)
                 out: List[GraphNode] = []
                 for record in records:
                     node = record["node"]
@@ -371,15 +392,16 @@ class Neo4jGraphBackend(BaseModel):
         cypher = (
             "UNWIND $ids AS sid "
             "CALL {{ WITH sid "
-            "MATCH (n:{label} {{{id_prop}: sid}})-[*1..{hops}]-(m) "
-            "RETURN DISTINCT m AS m LIMIT $cap }} "
+            "MATCH p = (n:`{label}` {{`{id_prop}`: sid}})-[*1..{hops}]-(m) "
+            + self._IN_SCOPE
+            + "RETURN DISTINCT m AS m LIMIT $cap }} "
             "RETURN sid AS source, collect(m) AS nodes"
         ).format(label=self.label, id_prop=self.id_property, hops=hops)
 
         def _run_query() -> Dict[str, List[GraphNode]]:
             result: Dict[str, List[GraphNode]] = {nid: [] for nid in ids}
             with self._driver_instance.session(database=self.database) as session:  # type: ignore[arg-type]
-                for record in session.run(cypher, ids=ids, cap=cap):
+                for record in session.run(cypher, ids=ids, cap=cap, scope=self.scope):
                     source = str(record["source"])
                     nodes: List[GraphNode] = []
                     for node in record["nodes"]:
@@ -400,13 +422,13 @@ class Neo4jGraphBackend(BaseModel):
 
     def __del__(self) -> None:
         """Release the shared driver and thread pool."""
-        driver = getattr(self, "_driver_instance", None)
+        driver, self._driver_instance = getattr(self, "_driver_instance", None), None
         if driver is not None:
             try:
                 driver.close()
             except Exception:  # pragma: no cover - best-effort cleanup
                 pass
-        executor = getattr(self, "_executor", None)
+        executor, self._executor = getattr(self, "_executor", None), None
         if executor is not None:
             try:
                 executor.shutdown(wait=False)

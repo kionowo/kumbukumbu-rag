@@ -11,6 +11,7 @@ Features:
 - Connection health monitoring
 """
 
+import asyncio
 import logging
 import os
 from contextlib import asynccontextmanager
@@ -57,11 +58,17 @@ class CheckpointManager:
         self.pool: Optional[AsyncConnectionPool[AsyncConnection[DictRow]]] = None
         self.checkpointer: Optional[AsyncPostgresSaver] = None
         self._initialized = False
+        self._initializing = asyncio.Lock()
 
     async def initialize(self) -> None:
         """Initialize connection pool and checkpointer."""
+        # Two callers at once would each open a pool, and one would be lost.
+        async with self._initializing:
+            await self._initialize()
+
+    async def _initialize(self) -> None:
         if self._initialized:
-            logger.warning("CheckpointManager already initialized")
+            logger.debug("CheckpointManager already initialized")
             return
 
         try:
@@ -153,8 +160,8 @@ class CheckpointManager:
             return {
                 "status": "healthy",
                 "pool_size": self.pool_size,
-                "connections_used": stats.get("pool_available", 0),
-                "connections_available": stats.get("pool_size", 0) - stats.get("pool_available", 0),
+                "connections_used": stats.get("pool_size", 0) - stats.get("pool_available", 0),
+                "connections_available": stats.get("pool_available", 0),
                 "initialized": self._initialized,
             }
         except Exception as e:

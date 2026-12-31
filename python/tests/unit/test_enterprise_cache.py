@@ -46,7 +46,7 @@ class TestEnterpriseCache:
     def test_generate_key_string(self, cache):
         key = cache._generate_key("hello")
         assert isinstance(key, str)
-        assert len(key) == 32  # md5 hex
+        assert len(key) == 64  # sha256 hex
 
     def test_generate_key_dict(self, cache):
         key = cache._generate_key({"a": 1, "b": 2})
@@ -210,13 +210,6 @@ class TestEnterpriseCacheAsync:
         results = await cache.get_cached_batch(list(cache.query_cache.keys()), cache_type="query")
         assert len(results) >= 0  # At least returns dict
 
-    async def test_cleanup_async(self, cache):
-        for i in range(15):
-            entry = CacheEntry(data=f"v{i}", timestamp=time.time())
-            cache.query_cache[f"k{i}"] = entry
-        await cache._cleanup_memory_cache_async(cache.query_cache, max_size=5)
-        assert len(cache.query_cache) <= 5
-
 
 class TestEnterpriseCacheDisk:
     @pytest.fixture
@@ -320,32 +313,17 @@ class TestEnterpriseCacheNormalize:
 
 
 class TestEnterpriseCacheSemanticWarm:
-    def test_warm_cache_indexes_embeddings_not_responses(self, tmp_path):
+    def test_warm_cache_indexes_embeddings_not_responses(self):
         """Warming builds the REUSABLE query-embedding cache (retrieval
         structure), never placeholder response entries in the semantic
         cache."""
-        import sys
-        import types
-
-        cache = EnterpriseCache(
-            cache_dir=str(tmp_path / "cache"),
-            enable_disk_cache=False,
-            enable_semantic_cache=True,
-        )
 
         class _FakeEmbedder:
             def embed_query(self, q):
                 return [float(len(q)), 1.0, 2.0]
 
-        # warm_cache does `from .embeddings import get_embeddings_model`;
-        # inject a stand-in module so the index-building path executes.
-        fake = types.ModuleType("kumbukumbu_rag.rag.embeddings")
-        fake.get_embeddings_model = lambda: _FakeEmbedder()
-        sys.modules["kumbukumbu_rag.rag.embeddings"] = fake
-        try:
-            cache.warm_cache(["query 1", "query 2", "query 3"])
-        finally:
-            del sys.modules["kumbukumbu_rag.rag.embeddings"]
+        cache = EnterpriseCache(enable_disk_cache=False, embedder=_FakeEmbedder())
+        cache.warm_cache(["query 1", "query 2", "query 3"])
 
         # Query embeddings cached under the normalized-query keys the runtime
         # paths consult (NOT dead composite-less semantic_index entries)...
@@ -356,19 +334,11 @@ class TestEnterpriseCacheSemanticWarm:
         # ...and NO response entries that could masquerade as answers.
         assert len(cache.semantic_cache) == 0
 
-    def test_first_contextual_query_after_warming_reuses_embedding(self, tmp_path):
+    def test_first_contextual_query_after_warming_reuses_embedding(self):
         """The point of warming: the first CONTEXTUAL query for a warmed
         question must NOT re-invoke the embedding model — the warmed embedding
         is reused on the semantic read path (and later on response insertion),
         under the same normalized-query key."""
-        import sys
-        import types
-
-        cache = EnterpriseCache(
-            cache_dir=str(tmp_path / "cache"),
-            enable_disk_cache=False,
-            enable_semantic_cache=True,
-        )
 
         class _CountingEmbedder:
             def __init__(self):
@@ -379,22 +349,17 @@ class TestEnterpriseCacheSemanticWarm:
                 return [float(len(q)), 1.0, 2.0]
 
         embedder = _CountingEmbedder()
-        fake = types.ModuleType("kumbukumbu_rag.rag.embeddings")
-        fake.get_embeddings_model = lambda: embedder
-        sys.modules["kumbukumbu_rag.rag.embeddings"] = fake
-        try:
-            cache.warm_cache(["What is law 1?"])
-            calls_after_warm = embedder.calls
-            assert calls_after_warm == 1  # warmed exactly once
+        cache = EnterpriseCache(enable_disk_cache=False, embedder=embedder)
+        cache.warm_cache(["What is law 1?"])
+        calls_after_warm = embedder.calls
+        assert calls_after_warm == 1  # warmed exactly once
 
-            # A real contextual query for the SAME question — must reuse the
-            # warmed embedding on the semantic read path.
-            result = cache.get_cached_response(
-                "What is law 1?",
-                context={"domain": "legal", "max_docs": 5},
-            )
-        finally:
-            del sys.modules["kumbukumbu_rag.rag.embeddings"]
+        # A real contextual query for the SAME question — must reuse the
+        # warmed embedding on the semantic read path.
+        result = cache.get_cached_response(
+            "What is law 1?",
+            context={"domain": "legal", "max_docs": 5},
+        )
 
         # No new embedding call: the warmed vector was reused.
         assert embedder.calls == calls_after_warm, "first contextual query re-embedded despite warming"
@@ -443,8 +408,11 @@ class TestEnterpriseCacheBatchOperations:
         assert results["l1"] == "resp"
 
     async def test_get_cached_batch_unknown_type(self, cache):
-        results = await cache.get_cached_batch(["k1"], cache_type="unknown")
-        assert results == {}
+        """The type is part of a file name: anything else is refused."""
+        with pytest.raises(ValueError, match="cache_type"):
+            await cache.get_cached_batch(["k1"], cache_type="unknown")
+        with pytest.raises(ValueError, match="cache_type"):
+            await cache.cache_batch([("k1", 1)], cache_type="../query")
 
     async def test_get_cached_batch_expired(self, cache):
         cache.query_cache["exp"] = CacheEntry(data="old", timestamp=time.time() - 9999, ttl=1.0)
@@ -501,66 +469,58 @@ class TestEnterpriseCacheTimingStats:
         assert len(cache.semantic_cache) == 0
 
 
+class _WordEmbedder:
+    """One dimension per known word: close when the words are the same."""
+
+    WORDS = "sales total in the year paris is it safe to eat a beats b".split()
+
+    def embed_query(self, q):
+        return [1.0] + [float(q.split().count(w)) for w in self.WORDS]
+
+
 class TestEnterpriseCacheSemanticLookup:
-    @pytest.mark.asyncio
-    async def test_semantic_cache_jaccard_hit(self, tmp_path):
-        cache = EnterpriseCache(
-            cache_dir=str(tmp_path / "cache"),
-            enable_disk_cache=False,
-            enable_semantic_cache=True,
-            similarity_threshold=0.5,
+    @staticmethod
+    def _cache(**options):
+        return EnterpriseCache(
+            enable_disk_cache=False, embedder=_WordEmbedder(), **{"similarity_threshold": 0.8, **options}
         )
-        # Insert a semantic cache entry with known key. It must be a COMPLETE
-        # response (answer + success) — the lookup guard rejects anything else.
-        key = "word1 word2 word3"
-        cache.semantic_cache[key] = CacheEntry(
-            data={"answer": "yes", "success": True},
-            timestamp=time.time(),
-        )
-        result = await cache._check_semantic_cache("word1 word2 word3")
-        assert result is not None
-        assert result["answer"] == "yes"
 
-    @pytest.mark.asyncio
-    async def test_semantic_cache_no_match(self, tmp_path):
-        cache = EnterpriseCache(
-            cache_dir=str(tmp_path / "cache"),
-            enable_disk_cache=False,
-            enable_semantic_cache=True,
-            similarity_threshold=0.9,
-        )
-        cache.semantic_cache["a b c"] = CacheEntry(data={"x": 1}, timestamp=time.time())
-        result = await cache._check_semantic_cache("completely different query words xyz")
-        assert result is None
+    async def _ask_after(self, cache, answered, asked):
+        await cache.cache_query_response(answered, {"answer": answered, "success": True})
+        hit = cache.get_cached_response(asked)
+        assert hit == await cache.get_cached_response_async(asked)
+        return hit and hit["answer"]
 
-    @pytest.mark.asyncio
-    async def test_semantic_cache_expired_skipped(self, tmp_path):
-        cache = EnterpriseCache(
-            cache_dir=str(tmp_path / "cache"),
-            enable_disk_cache=False,
-            enable_semantic_cache=True,
-            similarity_threshold=0.5,
-        )
-        cache.semantic_cache["word1 word2"] = CacheEntry(data={"a": 1}, timestamp=time.time() - 99999, ttl=1.0)
-        result = await cache._check_semantic_cache("word1 word2")
-        assert result is None
+    async def test_a_close_question_gets_the_answer(self):
+        assert await self._ask_after(self._cache(), "total sales in paris?", "the total sales in paris")
 
-    def test_get_cached_response_semantic_path(self, tmp_path):
-        cache = EnterpriseCache(
-            cache_dir=str(tmp_path / "cache"),
-            enable_disk_cache=False,
-            enable_semantic_cache=True,
-            similarity_threshold=0.5,
-        )
-        normalized = cache._normalize_query("test query words")
-        cache.semantic_cache[normalized] = CacheEntry(
-            data={"answer": "found", "success": True},
-            timestamp=time.time(),
-        )
-        result = cache.get_cached_response("test query words")
-        assert result is not None
-        assert result["answer"] == "found"
+    async def test_a_distant_one_does_not(self):
+        assert await self._ask_after(self._cache(), "total sales in paris?", "is it safe to eat") is None
 
+    @pytest.mark.parametrize(
+        ("answered", "asked"),
+        [
+            ("sales in the year 2023", "sales in the year 2024"),
+            ("is it safe to eat", "is it not safe to eat"),
+        ],
+    )
+    async def test_another_number_or_a_negation_is_another_question(self, answered, asked):
+        """Their embeddings are nearly the same: only the words tell them apart."""
+        assert await self._ask_after(self._cache(), answered, asked) is None
+
+    async def test_an_expired_answer_is_not_given(self):
+        cache = self._cache()
+        await cache.cache_query_response("total sales", {"answer": "1", "success": True}, ttl=-1.0)
+        assert cache.get_cached_response("the total sales") is None
+
+    async def test_without_an_embedder_only_the_same_question_matches(self):
+        cache = EnterpriseCache(enable_disk_cache=False)
+        assert await self._ask_after(cache, "Total  sales in Paris ?", "total sales in paris")
+        assert await self._ask_after(cache, "total sales in paris", "the total sales in paris") is None
+        assert await self._ask_after(cache, "is a != b", "is a = b") is None
+
+
+class TestEnterpriseCacheExpiredMemory:
     def test_get_cached_response_expired_memory(self, tmp_path):
         cache = EnterpriseCache(
             cache_dir=str(tmp_path / "cache"),
@@ -605,18 +565,6 @@ class TestBuildEnterpriseCache:
             build_enterprise_cache(tenant_id="", app_id="a1")
         with pytest.raises(ValueError):
             build_enterprise_cache(tenant_id="t1", app_id="")
-
-
-class TestEnterpriseCacheHasAiofiles:
-    def test_has_aiofiles_flag(self, tmp_path):
-        """Test HAS_AIOFILES is reflected in stats."""
-        cache = EnterpriseCache(
-            cache_dir=str(tmp_path / "cache"),
-            enable_disk_cache=False,
-        )
-        stats = cache.get_stats()
-        assert "async_support" in stats
-        assert isinstance(stats["async_support"], bool)
 
 
 class TestEnterpriseCacheDiskSaveFailure:
@@ -787,26 +735,6 @@ class TestEnterpriseCacheWarmWithEmbeddings:
         assert len(cache.semantic_index) == 0
 
 
-class TestEnterpriseCacheSemanticANN:
-    @pytest.mark.asyncio
-    async def test_check_semantic_expired_index_entry(self, tmp_path):
-        """Test semantic cache removes expired entries from ANN index."""
-        cache = EnterpriseCache(
-            cache_dir=str(tmp_path / "cache"),
-            enable_disk_cache=False,
-            enable_semantic_cache=True,
-            similarity_threshold=0.5,
-        )
-        # Add an expired semantic entry
-        key = "expired_entry"
-        cache.semantic_cache[key] = CacheEntry(data={"old": True}, timestamp=time.time() - 100000, ttl=1.0)
-        cache.semantic_index[key] = [1.0, 0.0, 0.0]
-
-        # Checking should skip expired entries
-        result = await cache._check_semantic_cache("expired_entry")
-        assert result is None
-
-
 class TestEnterpriseCacheDiskPersistence:
     @pytest.mark.asyncio
     async def test_save_and_load_from_disk(self, tmp_path):
@@ -915,8 +843,8 @@ class TestEnterpriseCacheDiskPersistence:
         ):
             cache = build_enterprise_cache(tenant_id="t", app_id="a")
             assert isinstance(cache, EnterpriseCache)
-            # Falls back to default similarity_threshold (0.85).
-            assert cache.similarity_threshold == 0.85
+            # Falls back to default similarity_threshold (0.95).
+            assert cache.similarity_threshold == 0.95
 
     @pytest.mark.asyncio
     async def test_async_save_disk_fallback(self, tmp_path):

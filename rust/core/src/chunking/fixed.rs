@@ -1,17 +1,18 @@
 use super::{utils, Chunker};
 use crate::{models::ChunkWithMetadata, Result};
-use std::collections::HashMap;
 
-/// Fixed-size chunker with configurable overlap
+/// Chunks of a fixed number of characters, each starting with the end of the
+/// one before.
 pub struct FixedSizeChunker {
     chunk_size: usize,
     overlap: usize,
 }
 
 impl FixedSizeChunker {
-    /// Create a new fixed-size chunker
+    /// Chunks of `chunk_size` characters, `overlap` of them shared with the
+    /// previous one. `overlap` must be under `chunk_size`.
     pub fn new(chunk_size: usize, overlap: usize) -> Result<Self> {
-        utils::validate_config(chunk_size, chunk_size * 2, overlap)?;
+        utils::validate_config(chunk_size, chunk_size, overlap)?;
         Ok(FixedSizeChunker {
             chunk_size,
             overlap,
@@ -31,59 +32,30 @@ impl FixedSizeChunker {
 
 impl Chunker for FixedSizeChunker {
     fn chunk_text(&self, text: &str) -> Result<Vec<ChunkWithMetadata>> {
-        if text.is_empty() {
-            return Ok(Vec::new());
-        }
-
         let mut chunks = Vec::new();
-        let text_bytes = text.as_bytes();
         let mut start = 0;
-
-        while start < text_bytes.len() {
-            let end = std::cmp::min(start + self.chunk_size, text_bytes.len());
-
-            // Ensure we're at a valid UTF-8 boundary
-            let mut chunk_end = end;
-            while chunk_end > start && !text.is_char_boundary(chunk_end) {
-                chunk_end -= 1;
+        while start < text.len() {
+            // Counted in characters, so both ends always fall between two.
+            let rest = &text[start..];
+            let end = rest
+                .char_indices()
+                .nth(self.chunk_size)
+                .map_or(text.len(), |(byte, _)| start + byte);
+            let chunk = &text[start..end];
+            if !chunk.trim().is_empty() {
+                chunks.push(chunk.to_string());
             }
-
-            if chunk_end == start {
-                // Handle case where a single character is larger than chunk_size
-                chunk_end = end;
-                while chunk_end < text_bytes.len() && !text.is_char_boundary(chunk_end) {
-                    chunk_end += 1;
-                }
-            }
-
-            let chunk_text = &text[start..chunk_end].to_string();
-            chunks.push(chunk_text.clone());
-
-            // Move to next chunk with overlap
-            if chunk_end >= text_bytes.len() {
+            if end == text.len() {
                 break;
             }
-
-            start = chunk_end.saturating_sub(self.overlap);
-            if start >= chunk_end {
-                start = chunk_end;
-            }
+            start = chunk
+                .char_indices()
+                .rev()
+                .take(self.overlap)
+                .last()
+                .map_or(end, |(byte, _)| start + byte);
         }
-
-        // Annotate chunks with metadata
-        let total_chunks = chunks.len();
-        Ok(chunks
-            .into_iter()
-            .enumerate()
-            .map(|(index, text)| ChunkWithMetadata {
-                text,
-                chunk_id: format!("chunk_{}", index),
-                chunk_index: index,
-                total_chunks,
-                sentence_span: None,
-                metadata: HashMap::new(),
-            })
-            .collect())
+        Ok(utils::annotate_chunks(chunks))
     }
 }
 
@@ -141,6 +113,23 @@ mod tests {
             assert_eq!(chunk.chunk_index, i);
             assert_eq!(chunk.total_chunks, chunks.len());
             assert_eq!(chunk.chunk_id, format!("chunk_{}", i));
+        }
+    }
+
+    #[test]
+    fn the_overlap_never_falls_inside_a_character() {
+        // Panicked: the start of the second chunk was counted back in bytes.
+        for (size, overlap) in [(20, 5), (4, 3), (1, 0), (7, 6)] {
+            let chunker = FixedSizeChunker::new(size, overlap).unwrap();
+            let text = "é世a😀".repeat(30);
+            let chunks = chunker.chunk_text(&text).unwrap();
+            let mut back = chunks[0].text.clone();
+            for pair in chunks.windows(2) {
+                let shared: String = pair[1].text.chars().take(overlap).collect();
+                assert!(pair[0].text.ends_with(&shared));
+                back.extend(pair[1].text.chars().skip(overlap));
+            }
+            assert_eq!(back, text);
         }
     }
 }

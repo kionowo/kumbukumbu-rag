@@ -13,37 +13,29 @@ def _valid(answer):
 
 
 @pytest.mark.asyncio
-async def test_semantic_sidecars_bounded_to_live_entries(tmp_path, monkeypatch):
-    import sys
-    import types
-
-    fake = types.ModuleType("kumbukumbu_rag.rag.embeddings")
-    fake.get_embeddings_model = lambda: type("E", (), {"embed_query": lambda self, q: [float(len(q)), 1.0]})()
-    sys.modules["kumbukumbu_rag.rag.embeddings"] = fake
-    try:
-        cache = EnterpriseCache(
-            cache_dir=str(tmp_path / "c"),
-            enable_disk_cache=False,
-            enable_semantic_cache=True,
-            max_semantic_cache_size=10,
+async def test_semantic_sidecars_bounded_to_live_entries(tmp_path):
+    cache = EnterpriseCache(
+        cache_dir=str(tmp_path / "c"),
+        enable_disk_cache=False,
+        enable_semantic_cache=True,
+        max_semantic_cache_size=10,
+        embedder=type("E", (), {"embed_query": lambda self, q: [float(len(q)), 1.0]})(),
+    )
+    # Insert far more than the semantic cache bound.
+    for i in range(60):
+        await cache.cache_query_response(
+            f"question number {i}",
+            _valid(f"a{i}"),
+            context={"domain": "d", "i": i},
         )
-        # Insert far more than the semantic cache bound.
-        for i in range(60):
-            await cache.cache_query_response(
-                f"question number {i}",
-                _valid(f"a{i}"),
-                context={"domain": "d", "i": i},
-            )
-        # The semantic cache is LRU-bounded; the sidecars must never exceed it.
-        assert len(cache.semantic_cache) <= 10
-        assert len(cache.semantic_index) <= len(cache.semantic_cache)
-        assert len(cache.semantic_context) <= len(cache.semantic_cache)
-        # No dead keys: every sidecar key has a live semantic_cache entry.
-        live = set(cache.semantic_cache)
-        assert set(cache.semantic_index) <= live
-        assert set(cache.semantic_context) <= live
-    finally:
-        del sys.modules["kumbukumbu_rag.rag.embeddings"]
+    # The semantic cache is LRU-bounded; the sidecars must never exceed it.
+    assert len(cache.semantic_cache) <= 10
+    assert len(cache.semantic_index) <= len(cache.semantic_cache)
+    assert len(cache.semantic_context) <= len(cache.semantic_cache)
+    # No dead keys: every sidecar key has a live semantic_cache entry.
+    live = set(cache.semantic_cache)
+    assert set(cache.semantic_index) <= live
+    assert set(cache.semantic_context) <= live
 
 
 @pytest.mark.asyncio

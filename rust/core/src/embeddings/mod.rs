@@ -32,3 +32,9 @@ pub use kumbukumbu_embeddings::{space, SpaceMismatch, SpaceVerdict};
 /// re-exported here so implementors and callers can name it without taking a
 /// direct dependency on the shared crate.
 pub use kumbukumbu_embeddings::Error as EmbeddingError;
+
+mod bow;
+mod select;
+
+pub use bow::{bow_embed, BowEmbeddingProvider, BOW_DIMENSION};
+pub use select::{build_embedder, embedding_selection};

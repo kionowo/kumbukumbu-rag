@@ -159,7 +159,13 @@ impl OnnxCrossEncoderModel {
 
             // Absent means every position is real; for a pair the tokenizer
             // gives the segment ids, which the cross-encoder reads.
+            // A pair cut to fit still ends with the separator the model expects.
             for (i, &id) in ids.iter().take(seq_len).enumerate() {
+                let id = if i + 1 == seq_len {
+                    ids[ids.len() - 1]
+                } else {
+                    id
+                };
                 input_ids.push(id as i64);
                 attention_mask.push(enc.attention_mask().map_or(1, |m| m[i] as i64));
                 token_type_ids.push(enc.type_ids().map_or(0, |t| t[i] as i64));
@@ -257,7 +263,7 @@ impl CrossEncoderModel for OnnxCrossEncoderModel {
             return Ok(Vec::new());
         }
         let mut scores = Vec::with_capacity(texts.len());
-        for chunk in texts.chunks(self.config.batch_size) {
+        for chunk in texts.chunks(self.config.batch_size.max(1)) {
             scores.extend(self.infer_chunk(query, chunk)?);
         }
         Ok(scores)

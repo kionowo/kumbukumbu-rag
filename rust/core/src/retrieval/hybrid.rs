@@ -5,7 +5,7 @@
 //! where k=60 is the standard constant, and rank is 1-indexed
 
 use super::bm25::{BM25Index, BM25Result};
-use super::similarity::ScoredResult;
+use super::similarity::{higher_first, ScoredResult};
 use std::collections::HashMap;
 
 /// Hybrid search configuration
@@ -105,7 +105,7 @@ impl HybridSearch {
         k: usize,
     ) -> Vec<HybridResult> {
         // Get BM25 keyword results
-        let keyword_results = self.bm25.search(query_text, k * 2); // Fetch more for fusion
+        let keyword_results = self.bm25.search(query_text, k.saturating_mul(2)); // Fetch more for fusion
 
         // Normalize and fuse results
         self.fuse_results(vector_results, keyword_results, k)
@@ -164,11 +164,7 @@ impl HybridSearch {
 
         // Sort by combined score and return top k
         let mut results: Vec<_> = fused_scores.into_values().collect();
-        results.sort_by(|a, b| {
-            b.score
-                .partial_cmp(&a.score)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
+        results.sort_by(|a, b| higher_first(a.score, b.score).then(a.id.cmp(&b.id)));
         results.truncate(k);
         results
     }

@@ -5,7 +5,7 @@
 //! - Remote reranking (API-based)
 //! - Custom reranking logic
 
-use super::similarity::ScoredResult;
+use super::similarity::{higher_first, ScoredResult};
 
 use serde::{Deserialize, Serialize};
 
@@ -97,11 +97,7 @@ fn rescore(
 }
 
 fn best_first(results: &mut [ScoredResult]) {
-    results.sort_by(|a, b| {
-        b.score
-            .partial_cmp(&a.score)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
+    results.sort_by(|a, b| higher_first(a.score, b.score));
 }
 
 /// `try_rerank`, and the results as they were scored before when it fails.

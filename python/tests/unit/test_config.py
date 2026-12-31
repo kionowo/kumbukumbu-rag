@@ -33,7 +33,7 @@ class TestGetRagConfig:
         assert cfg["k"] == 4
         assert cfg["quality_mode"] == "hybrid"
         assert cfg["enable_cache"] is True
-        assert cfg["similarity_threshold"] == 0.85
+        assert cfg["similarity_threshold"] == 0.95
 
     def test_custom_k(self, clean_env):
         os.environ["RAG_DEFAULT_K"] = "10"
@@ -53,7 +53,7 @@ class TestGetRagConfig:
     def test_invalid_similarity_threshold(self, clean_env):
         os.environ["RAG_SEMANTIC_SIMILARITY_THRESHOLD"] = "not_a_number"
         cfg = get_rag_config()
-        assert cfg["similarity_threshold"] == 0.85  # fallback
+        assert cfg["similarity_threshold"] == 0.95  # fallback
 
     def test_custom_similarity_threshold(self, clean_env):
         os.environ["RAG_SEMANTIC_SIMILARITY_THRESHOLD"] = "0.75"

@@ -5,6 +5,7 @@ Configurable RAG Service - Enterprise RAG with adjustable quality detection mode
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import re
@@ -12,7 +13,7 @@ import time
 from enum import Enum
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
-from .enterprise_cache import build_enterprise_cache
+from .enterprise_cache import EnterpriseCache, build_enterprise_cache
 
 # Batch-query bounds (env-configurable; no hardcoded caps). ``_MAX`` rejects
 # oversized batches outright; ``_CONCURRENCY`` bounds how many queries run at
@@ -103,6 +104,16 @@ def _parse_quality_score(reflection: str) -> Optional[float]:
     return max(0.0, min(1.0, num / denom))
 
 
+# Whole words: "loi" is in "exploit", "quel" in "sequel".
+_FRENCH = re.compile(
+    r"\b(quel(le)?s?|lois?|pouvoirs?|pourquoi|comment|combien|est-ce|qu['’])\b|\bqu['’]", re.IGNORECASE
+)
+
+
+def _is_french(question: str) -> bool:
+    return _FRENCH.search(question) is not None
+
+
 class _ChunkAsDocument:
     """Tiny duck-typed shim that mimics LangChain Document for downstream
     prompt-building code. Used on the L1 path to project
@@ -121,7 +132,6 @@ class _ChunkAsDocument:
 
 
 # Performance monitoring hooks
-_slow_queries: List[Dict[str, Any]] = []  # Track slow queries for debugging
 _slow_query_threshold_ms = 2000  # Alert if query takes >2s
 
 
@@ -172,6 +182,13 @@ class RAGPipeline:
         await pipeline.initialize()
         result = await pipeline.query("What is X?")
 
+    **Cache**: an answer is reused for the same question on the same corpus, for
+    a day at most. A retriever may say which corpus it searches (``corpus_id``)
+    and when it changed (``corpus_version``), as :class:`~kumbukumbu_rag.RAGService`
+    does; a change it reports empties the answers kept. Changes made by another
+    process are not seen until the answers expire: call :meth:`clear_cache`, or
+    pass ``enable_cache=False``.
+
     Quality Modes:
     - NONE: Maximum speed, no quality assurance
     - HYBRID: Balanced speed + quality with heuristic checks
@@ -190,12 +207,23 @@ class RAGPipeline:
         tenant_id: str = "default_tenant",
         app_id: str = "default_app",
         warm_queries: Optional[List[str]] = None,
+        cache: Optional[EnterpriseCache] = None,
+        max_doc_chars: Optional[int] = 4000,
     ):
+        """
+        ``cache`` replaces the one the pipeline would build, for instance to give
+        it an embedder or another directory; it must be of the same tenant and
+        application. ``max_doc_chars`` cuts each passage given to the LLM; ``None``
+        gives them whole.
+        """
         # Enforce mandatory tenant context
         if not tenant_id or not app_id:
             raise ValueError("Tenant ID and App ID are required for isolation")
         self.tenant_id = tenant_id
         self.app_id = app_id
+        if max_doc_chars is not None and max_doc_chars < 1:
+            raise ValueError(f"max_doc_chars must be at least 1, or None: {max_doc_chars}")
+        self.max_doc_chars = max_doc_chars
 
         self.llm_service = llm_service
         # Retrieval is Protocol-typed only. No legacy LangChain
@@ -224,13 +252,22 @@ class RAGPipeline:
                 self.retrieval_mode = RetrievalMode.STANDARD
         else:
             self.retrieval_mode = retrieval_mode or RetrievalMode.STANDARD
+        if self.retrieval_mode is not RetrievalMode.STANDARD:
+            logger.warning(
+                "retrieval_mode=%s has no effect: the l1_retriever decides how to retrieve", self.retrieval_mode.value
+            )
         self.hierarchical_retriever = hierarchical_retriever
 
+        if cache is not None and (cache.tenant_id, cache.app_id) != (tenant_id, app_id):
+            raise ValueError("cache belongs to another tenant or application")
         self.enable_cache = enable_cache
         # Per-instance cache scoped to this tenant+app — never share a
         # cache across tenants, even when the EnterpriseCache key prefix
         # would technically isolate them.
-        self.cache = build_enterprise_cache(tenant_id=self.tenant_id, app_id=self.app_id) if enable_cache else None
+        self.cache: Optional[EnterpriseCache] = None
+        if enable_cache:
+            self.cache = cache or build_enterprise_cache(tenant_id=self.tenant_id, app_id=self.app_id)
+        self._corpus_version: Any = None
         # Optional list of queries to pre-warm the cache with. Defaults to
         # an empty list (no warming). The pipeline is infrastructure and
         # owns no business content — callers supply domain-specific
@@ -276,6 +313,18 @@ class RAGPipeline:
         except Exception as e:
             logger.warning(f"Cache warming failed: {e}")
 
+    def _current_corpus_version(self) -> Any:
+        """The retriever's ``corpus_version``. When it moved since the last call,
+        the answers kept are of a corpus that is no more: they are dropped."""
+        version = getattr(self.l1_retriever, "corpus_version", None)
+        if not isinstance(version, (int, str)):
+            return None
+        if self.cache and self._corpus_version is not None and version != self._corpus_version:
+            self.cache.clear_cache("query")
+            self.cache.clear_cache("semantic")
+        self._corpus_version = version
+        return version
+
     def _record_slow_query(self, question: str, response_time: float):
         """Record slow queries for performance debugging"""
         if response_time > _slow_query_threshold_ms / 1000:
@@ -300,13 +349,6 @@ class RAGPipeline:
     ) -> Dict[str, Any]:
         """Perform quality check based on configured mode with caching"""
 
-        # Check quality check cache first (HYBRID mode optimization)
-        cache_key = f"{self.tenant_id}:{self.app_id}:{question}:{answer[:50]}"
-        if cache_key in self.quality_check_cache:
-            cached_result = self.quality_check_cache[cache_key]
-            cached_result["cached"] = True
-            return cached_result
-
         if self.quality_mode == QualityMode.NONE:
             return {
                 "quality_score": 1.0,  # Assume good quality
@@ -319,6 +361,11 @@ class RAGPipeline:
         quality_start = time.perf_counter()
 
         if self.quality_mode == QualityMode.HYBRID:
+            # Everything the score is worked out from.
+            cache_key = json.dumps([question, answer, doc_text])
+            if cache_key in self.quality_check_cache:
+                return {**self.quality_check_cache[cache_key], "cached": True}
+
             # Hybrid heuristic-based quality check
             answer_lower = answer.lower()
             query_keywords = [word for word in question.lower().split() if len(word) > 2]
@@ -376,8 +423,7 @@ class RAGPipeline:
             }
 
             # Cache quality check result
-            cache_key = f"{self.tenant_id}:{self.app_id}:{question}:{answer[:50]}"
-            self.quality_check_cache[cache_key] = result
+            self.quality_check_cache[cache_key] = dict(result)
             # Keep cache size reasonable
             if len(self.quality_check_cache) > 1000:
                 # Remove oldest entries
@@ -389,12 +435,12 @@ class RAGPipeline:
 
         elif self.quality_mode == QualityMode.FULL:
             # Full LLM reflection
-            is_french = any(word in question.lower() for word in ["quelle", "quel", "loi", "pouvoir"])
+            is_french = _is_french(question)
 
             if is_french:
                 reflection_prompt = f"""Analysez cette réponse:
 Question: {question}
-Documents: {doc_text[:300]}
+Documents: {doc_text}
 Réponse: {answer}
 
 La réponse est-elle:
@@ -407,7 +453,7 @@ Confiance: [faible/moyenne/élevée]"""
             else:
                 reflection_prompt = f"""Analyze this response:
 Question: {question}
-Documents: {doc_text[:300]}
+Documents: {doc_text}
 Answer: {answer}
 
 Is the answer:
@@ -609,7 +655,15 @@ Confidence: [low/medium/high]"""
             "max_docs": max_docs,
             "max_tokens": max_tokens,
             "quality_mode": self.quality_mode.value,
+            "max_doc_chars": self.max_doc_chars,
         }
+        corpus_id = getattr(self.l1_retriever, "corpus_id", None)
+        if isinstance(corpus_id, str):
+            cache_context["corpus"] = corpus_id
+        model = getattr(self.llm_service, "model", None)
+        if isinstance(model, str):
+            cache_context["model"] = model
+        corpus_version = self._current_corpus_version()
 
         # STEP 1: Check cache if enabled
         if self.enable_cache and self.cache:
@@ -633,7 +687,7 @@ Confidence: [low/medium/high]"""
         # STEP 2: Execute RAG pipeline
         try:
             # Language detection
-            is_french = any(word in question.lower() for word in ["quelle", "quel", "loi", "pouvoir"])
+            is_french = _is_french(question)
 
             # Document retrieval via the L1 Retriever Protocol. The
             # legacy LangChain `retriever=` path was removed; consumers
@@ -665,7 +719,9 @@ Confidence: [low/medium/high]"""
             retrieval_time = time.perf_counter() - retrieval_start
 
             # Prepare prompt
-            doc_text = "\n".join([f"{i+1}. {doc.page_content[:150]}" for i, doc in enumerate(documents[:max_docs])])
+            doc_text = "\n".join(
+                f"{i+1}. {doc.page_content[: self.max_doc_chars]}" for i, doc in enumerate(documents[:max_docs])
+            )
 
             if is_french:
                 prompt = f"Q: {question}\nDocs: {doc_text}\nR:"
@@ -678,7 +734,9 @@ Confidence: [low/medium/high]"""
             answer = ""
             if self.llm_service is not None:
                 llm_start = time.perf_counter()
-                model_params = {"max_tokens": max_tokens, "temperature": 0.1}
+                model_params: Dict[str, Any] = {"max_tokens": max_tokens, "temperature": 0.1}
+                if isinstance(model, str):
+                    model_params["model"] = model
 
                 # Check LLM cache
                 cached_llm_response = None
@@ -730,8 +788,14 @@ Confidence: [low/medium/high]"""
                 "llm_cache_hit": llm_cache_hit,
             }
 
-            # Cache response if quality is acceptable
-            if self.enable_cache and self.cache and quality_result.get("quality_score", 0) >= 0.4:
+            # Cache response if quality is acceptable, unless the corpus changed
+            # while it was being written.
+            if (
+                self.enable_cache
+                and self.cache
+                and quality_result.get("quality_score", 0) >= 0.4
+                and corpus_version == self._current_corpus_version()
+            ):
                 cache_ttl = 3600.0 if quality_result.get("quality_score", 0) < 0.7 else 86400.0
                 await self.cache.cache_query_response(
                     question,

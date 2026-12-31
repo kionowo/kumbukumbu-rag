@@ -82,3 +82,17 @@ class TestContextCompressor:
         assert "chunk text" in prompt
         assert "QUERY:" in prompt
         assert "CHUNKS:" in prompt
+
+
+async def test_an_empty_summary_leaves_the_passages():
+    from types import SimpleNamespace
+
+    from kumbukumbu_rag.query_context_compressor import ContextCompressionConfig, ContextCompressor
+
+    class _Silent:
+        async def generate_response(self, prompt):
+            return " "
+
+    compressor = ContextCompressor(config=ContextCompressionConfig(enabled=True), llm_service=_Silent())
+    results = [SimpleNamespace(text="one"), SimpleNamespace(text="two")]
+    assert await compressor.compress_from_results("q", results) == "one\n\ntwo"

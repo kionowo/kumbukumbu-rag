@@ -56,7 +56,7 @@ def get_rag_data_path() -> str:
     function (not a module-level constant) so path resolution is not
     frozen at import time and has no import-time side-effects.
     """
-    return os.environ.get("RAG_DATA_PATH", get_default_rag_path())
+    return os.environ.get("RAG_DATA_PATH") or get_default_rag_path()
 
 
 # Legacy paths for backward compatibility (will be deprecated)
@@ -69,22 +69,16 @@ SEARCH_K = 8
 RERANK_K = 5
 USE_RERANKING = True
 
-# Configuration par défaut des domaines
+# Default domains
 DEFAULT_DOMAINS = ["framework"]
 
-# Paramètres spécifiques par domaine (optionnel)
+# Settings of a domain (optional)
 DOMAIN_CONFIG: Dict[str, Dict[str, Union[int, float, bool, str]]] = {"framework": {"CHUNK_SIZE": 500, "RERANK_K": 5}}
 
 
 def get_domain_config(domain: str) -> Dict[str, Union[int, float, bool, str]]:
     """
-    Obtenir la configuration pour un domaine spécifique.
-
-    Args:
-        domain: Nom du domaine
-
-    Returns:
-        Configuration du domaine
+    The settings of a domain, or the defaults.
     """
     if domain in DOMAIN_CONFIG:
         return DOMAIN_CONFIG[domain]
@@ -97,38 +91,32 @@ def get_domain_config(domain: str) -> Dict[str, Union[int, float, bool, str]]:
     }
 
 
+def _domain_name(domain: str) -> str:
+    """``domain`` as the name of a folder. One that leads anywhere else is refused:
+    :func:`init_domain_folders` deletes what it names."""
+    name = domain.strip().lower()
+    if not name or name in (".", "..") or any(c in name for c in "/\\:\0"):
+        raise ValueError(f"not a domain name: {domain!r}")
+    return name
+
+
 def get_vectorstore_path(domain: str) -> str:
     """
-    Obtenir le chemin vers la base vectorielle pour un domaine spécifique.
-
-    Args:
-        domain: Nom du domaine
-
-    Returns:
-        Chemin vers la base vectorielle
+    Where the vector store of a domain is.
     """
-    return os.path.join(get_rag_data_path(), f"vectorstore_{domain}")
+    return os.path.join(get_rag_data_path(), f"vectorstore_{_domain_name(domain)}")
 
 
 def get_new_documents_path(domain: str) -> str:
     """
-    Obtenir le chemin vers les nouveaux documents pour un domaine spécifique.
-
-    Args:
-        domain: Nom du domaine
-
-    Returns:
-        Chemin vers les nouveaux documents
+    Where to put the documents of a domain (see :func:`init_domain_folders`).
     """
-    return os.path.join(get_rag_data_path(), "documents", domain)
+    return os.path.join(get_rag_data_path(), "new_documents", _domain_name(domain))
 
 
 def ensure_rag_directories():
     """
-    Créer les répertoires RAG s'ils n'existent pas.
-
-    Returns:
-        True si les répertoires ont été créés avec succès
+    Create the RAG directories that do not exist; False when it could not.
     """
     try:
         # Create main RAG directory
@@ -143,30 +131,24 @@ def ensure_rag_directories():
 
         return True
     except Exception as e:
-        print(f"Erreur lors de la création des répertoires RAG: {e}")
+        _logger.error("Cannot create the RAG directories: %s", e)
         return False
 
 
 def get_documents_path() -> str:
     """
-    Obtenir le chemin principal vers les documents RAG.
+    The main documents directory.
 
     Directory creation is intentionally *not* performed here — call
     :func:`ensure_rag_directories` once as an explicit setup step. This
     getter has no filesystem side-effects.
-
-    Returns:
-        Chemin vers le répertoire des documents
     """
     return os.path.join(get_rag_data_path(), "documents")
 
 
 def find_documents_in_legacy_paths() -> List[str]:
     """
-    Chercher des documents dans les anciens emplacements pour migration.
-
-    Returns:
-        Liste des chemins vers les documents trouvés
+    The documents left in the former locations.
     """
     import glob
 
@@ -212,14 +194,14 @@ def init_domain_folders(domain: str, force: bool = False) -> bool:
     supported file formats.
 
     Args:
-        domain: domain name (lowercased internally).
+        domain: domain name, lowercased; a plain folder name.
         force: when True, existing directories are wiped and recreated.
 
     Returns:
         True when folders were created (or recreated under ``force``);
         False when they already existed and ``force=False``.
     """
-    domain = domain.lower()
+    domain = _domain_name(domain)
 
     rag_data_path = get_rag_data_path()
     vectorstore_dir = os.path.join(rag_data_path, f"vectorstore_{domain}")

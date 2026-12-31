@@ -30,7 +30,7 @@ pub use onnx_reranker::{OnnxCrossEncoderConfig, OnnxCrossEncoderModel};
 pub use reranker::{
     CrossEncoderModel, CrossEncoderReranker, NoOpReranker, RemoteReranker, Reranker,
 };
-pub use similarity::{ScoredResult, SimilaritySearch};
+pub use similarity::{higher_first, ScoredResult, SimilaritySearch};
 pub use vectorstore::{
     collection_manifest_point_id, content_version, manifest_point_id, scope_key, scope_matches,
     stable_point_id, text_checksum, InMemoryVectorStore, Point, QdrantVectorStore,

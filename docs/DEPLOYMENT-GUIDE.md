@@ -330,8 +330,10 @@ kubectl port-forward svc/kumbukumbu-rag-service 8000:80
 
 ### Database & Row-Level Security (Postgres)
 
-The relational layer (`migrations/001_rag_schema.sql`) enforces tenant + app
-isolation with PostgreSQL Row-Level Security. RLS only protects against a
+Optional, and for your own application: the server keeps its documents in Qdrant
+and neither reads nor writes these tables. `migrations/001_rag_schema.sql` is a
+schema to keep documents and ingestion records in PostgreSQL as well, with
+tenant + app isolation by Row-Level Security. RLS only protects against a
 **non-superuser** role, so the application **must not** connect as a superuser
 (e.g. `postgres`) — doing so silently disables every isolation policy.
 

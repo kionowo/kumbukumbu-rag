@@ -1,6 +1,6 @@
 //! VectorStore trait for pluggable vector database backends
 
-use crate::retrieval::ScoredResult;
+use crate::retrieval::{higher_first, ScoredResult};
 use async_trait::async_trait;
 use serde_json::Value;
 
@@ -478,6 +478,115 @@ impl InMemoryVectorStore {
             .map(|(&id, vec)| (id, vec.clone(), inner.metadata.get(&id).cloned()))
             .collect()
     }
+
+    /// The ids whose payload holds every one of `fields`.
+    pub fn ids_where(&self, fields: &serde_json::Map<String, Value>) -> Vec<u64> {
+        let inner = self.inner.read().expect("in-memory store lock poisoned");
+        inner
+            .metadata
+            .iter()
+            .filter(|(_, payload)| holds(Some(payload), fields))
+            .map(|(&id, _)| id)
+            .collect()
+    }
+
+    /// Whether a vector is stored under `id`.
+    pub fn contains(&self, id: u64) -> bool {
+        let inner = self.inner.read().expect("in-memory store lock poisoned");
+        inner.vectors.contains_key(&id)
+    }
+
+    /// Those of `ids` whose payload holds every one of `fields`.
+    pub fn ids_among(
+        &self,
+        ids: impl IntoIterator<Item = u64>,
+        fields: &serde_json::Map<String, Value>,
+    ) -> Vec<u64> {
+        let inner = self.inner.read().expect("in-memory store lock poisoned");
+        ids.into_iter()
+            .filter(|id| {
+                inner
+                    .metadata
+                    .get(id)
+                    .is_some_and(|p| holds(Some(p), fields))
+            })
+            .collect()
+    }
+
+    /// The `k` nearest among the points whose payload holds every one of `fields`.
+    pub fn search_where(
+        &self,
+        query: &[f32],
+        k: usize,
+        fields: &serde_json::Map<String, Value>,
+    ) -> crate::Result<Vec<ScoredResult>> {
+        self.rank(query, k, None, |payload| holds(payload, fields))
+    }
+
+    fn rank(
+        &self,
+        query: &[f32],
+        k: usize,
+        threshold: Option<f32>,
+        keep: impl Fn(Option<&Value>) -> bool,
+    ) -> crate::Result<Vec<ScoredResult>> {
+        if query.len() != self.dimension {
+            return Err(crate::Error::from("Query dimension mismatch"));
+        }
+
+        use crate::retrieval::distance::{
+            CosineSimilarity, DistanceMetric, DotProduct, L2Distance, L2DistanceSquared,
+        };
+
+        let inner = self.inner.read().expect("in-memory store lock poisoned");
+        let mut results = Vec::new();
+
+        for (&id, vector) in &inner.vectors {
+            // Asked BEFORE scoring/ranking, so that points left out can never
+            // crowd out the ones asked for.
+            let payload = inner.metadata.get(&id);
+            if !keep(payload) {
+                continue;
+            }
+
+            let score = match self.metric.as_str() {
+                "cosine" => CosineSimilarity.distance(query, vector).unwrap_or(-1.0),
+                "dot_product" => DotProduct.distance(query, vector).unwrap_or(0.0),
+                "l2" => -L2Distance.distance(query, vector).unwrap_or(f32::MAX),
+                "l2_squared" => -L2DistanceSquared
+                    .distance(query, vector)
+                    .unwrap_or(f32::MAX),
+                _ => continue,
+            };
+
+            if let Some(thresh) = threshold {
+                if score < thresh {
+                    continue;
+                }
+            }
+
+            results.push(ScoredResult {
+                id,
+                score,
+                payload: payload.cloned(),
+            });
+        }
+
+        results.sort_by(|a, b| higher_first(a.score, b.score).then(a.id.cmp(&b.id)));
+        results.truncate(k);
+        Ok(results)
+    }
+}
+
+/// Whether `payload` holds every one of `fields`. 1 and 1.0 are one number.
+fn holds(payload: Option<&Value>, fields: &serde_json::Map<String, Value>) -> bool {
+    fields.iter().all(|(key, wanted)| {
+        let found = payload.and_then(|p| p.get(key));
+        match (found.and_then(Value::as_f64), wanted.as_f64()) {
+            (Some(found), Some(wanted)) => found == wanted,
+            _ => found == Some(wanted),
+        }
+    })
 }
 
 #[async_trait]
@@ -493,9 +602,12 @@ impl VectorStore for InMemoryVectorStore {
         }
         let mut inner = self.inner.write().expect("in-memory store lock poisoned");
         inner.vectors.insert(id, vector);
-        if let Some(m) = metadata {
-            inner.metadata.insert(id, m);
-        }
+        // As Qdrant does, the payload is replaced with the vector: none given is
+        // none kept.
+        match metadata {
+            Some(m) => inner.metadata.insert(id, m),
+            None => inner.metadata.remove(&id),
+        };
         Ok(())
     }
 
@@ -567,55 +679,9 @@ impl VectorStore for InMemoryVectorStore {
         threshold: Option<f32>,
         filter: &ScopeFilter,
     ) -> crate::Result<Vec<ScoredResult>> {
-        if query.len() != self.dimension {
-            return Err(crate::Error::from("Query dimension mismatch"));
-        }
-
-        use crate::retrieval::distance::{
-            CosineSimilarity, DistanceMetric, DotProduct, L2Distance, L2DistanceSquared,
-        };
-
-        let inner = self.inner.read().expect("in-memory store lock poisoned");
-        let mut results = Vec::new();
-
-        for (&id, vector) in &inner.vectors {
-            // Apply the scope predicate BEFORE scoring/ranking so out-of-scope
-            // points can never crowd out the requested scope's matches.
-            let payload = inner.metadata.get(&id);
-            if !scope_matches(payload, filter) {
-                continue;
-            }
-
-            let score = match self.metric.as_str() {
-                "cosine" => CosineSimilarity.distance(query, vector).unwrap_or(-1.0),
-                "dot_product" => DotProduct.distance(query, vector).unwrap_or(0.0),
-                "l2" => -L2Distance.distance(query, vector).unwrap_or(f32::MAX),
-                "l2_squared" => -L2DistanceSquared
-                    .distance(query, vector)
-                    .unwrap_or(f32::MAX),
-                _ => continue,
-            };
-
-            if let Some(thresh) = threshold {
-                if score < thresh {
-                    continue;
-                }
-            }
-
-            results.push(ScoredResult {
-                id,
-                score,
-                payload: payload.cloned(),
-            });
-        }
-
-        results.sort_by(|a, b| {
-            b.score
-                .partial_cmp(&a.score)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
-        results.truncate(k);
-        Ok(results)
+        self.rank(query, k, threshold, |payload| {
+            scope_matches(payload, filter)
+        })
     }
 
     async fn get_points(&self, ids: &[u64]) -> crate::Result<Vec<Point>> {
@@ -912,7 +978,13 @@ impl QdrantVectorStore {
                 _ => continue,
             };
 
-            let score = point.score;
+            // Qdrant gives the distance itself, where lower is closer. Scores
+            // here are higher when closer, as in the in-memory store.
+            let score = if self.config.metric == "l2" {
+                -point.score
+            } else {
+                point.score
+            };
             let payload_json = serde_json::to_value(point.payload)
                 .unwrap_or_else(|_| Value::Object(Default::default()));
 
@@ -929,11 +1001,7 @@ impl QdrantVectorStore {
             });
         }
 
-        results.sort_by(|a, b| {
-            b.score
-                .partial_cmp(&a.score)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
+        results.sort_by(|a, b| higher_first(a.score, b.score));
         Ok(results)
     }
 }
@@ -1318,6 +1386,48 @@ impl VectorStore for QdrantVectorStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn an_infinite_vector_does_not_break_the_ranking() {
+        // Its score is NaN; a sort that takes NaN for equal to all may panic.
+        let store = InMemoryVectorStore::new(1);
+        for id in 0..200u64 {
+            let value = if id % 3 == 0 { f32::INFINITY } else { 1.0 };
+            store.upsert(id, vec![value], None).await.unwrap();
+        }
+        let found = store.search(&[1.0], 200).await.unwrap();
+        assert!(!found[0].score.is_nan() && found[199].score.is_nan());
+        assert_eq!(found[0].id, 1);
+    }
+
+    #[tokio::test]
+    async fn a_vector_written_again_without_a_payload_has_none() {
+        let store = InMemoryVectorStore::new(1);
+        let old = serde_json::json!({"text": "old"});
+        store.upsert(1, vec![1.0], Some(old)).await.unwrap();
+        store.upsert(1, vec![1.0], None).await.unwrap();
+        assert!(store.search(&[1.0], 1).await.unwrap()[0].payload.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_search_by_fields_ranks_only_what_holds_them() {
+        let store = InMemoryVectorStore::new(2);
+        for id in 0..50u64 {
+            let payload = serde_json::json!({"tenant": if id == 7 {"a"} else {"b"}, "n": id});
+            let vector = vec![if id == 7 { 0.1 } else { 1.0 }, 1.0 - 0.01 * id as f32];
+            store.upsert(id, vector, Some(payload)).await.unwrap();
+        }
+        let fields = |v: Value| v.as_object().unwrap().clone();
+        let a = fields(serde_json::json!({"tenant": "a"}));
+        let found = store.search_where(&[1.0, 0.0], 3, &a).unwrap();
+        assert_eq!(found.iter().map(|r| r.id).collect::<Vec<_>>(), [7]);
+        assert_eq!(store.ids_where(&a), [7]);
+        assert_eq!(store.ids_among([6, 7, 99], &a), [7]);
+        assert_eq!(store.ids_where(&fields(serde_json::json!({"n": 3.0}))), [3]);
+        assert!(store
+            .ids_where(&fields(serde_json::json!({"other": null})))
+            .is_empty());
+    }
 
     /// Qdrant asleep: nothing listens, then it does. The client's own error is
     /// used, so a change of its wording fails here.

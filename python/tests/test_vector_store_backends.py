@@ -1,6 +1,6 @@
-"""Integration tests for vector store backends (Pinecone and Weaviate).
+"""The Pinecone adapter against a mock, and what the backends' settings refuse.
 
-Tests use mocks to verify adapter logic without actual services.
+The same operations against real services: integration/test_vector_stores_live.py.
 """
 
 import sys
@@ -12,18 +12,13 @@ import pytest
 # pinecone and weaviate are imported *locally* inside __init__ methods,
 # so injecting into sys.modules is the correct approach.
 _mock_pinecone = MagicMock()
-_mock_weaviate = MagicMock()
-_mock_weaviate_auth = MagicMock()
 sys.modules["pinecone"] = _mock_pinecone
-sys.modules["weaviate"] = _mock_weaviate
-sys.modules["weaviate.auth"] = _mock_weaviate_auth
 
 from kumbukumbu_rag.rag_service import (  # noqa: E402 — after the sys.modules stand-ins above
     PineconeBackend,
     VectorStoreAdapter,
     VectorStoreBackend,
     VectorStoreConfig,
-    WeaviateBackend,
     _validate_pinecone_config,
     _validate_weaviate_config,
 )
@@ -42,11 +37,9 @@ def _ensure_backend_mocks():
     module order-independent; the prior state is restored afterwards so we don't
     pollute anyone else.
     """
-    keys = ("pinecone", "weaviate", "weaviate.auth")
+    keys = ("pinecone",)
     prev = {k: sys.modules.get(k) for k in keys}
     sys.modules["pinecone"] = _mock_pinecone
-    sys.modules["weaviate"] = _mock_weaviate
-    sys.modules["weaviate.auth"] = _mock_weaviate_auth
     try:
         yield
     finally:
@@ -193,96 +186,6 @@ def test_pinecone_backend_search():
 # Weaviate Backend Tests
 
 
-def test_weaviate_backend_init():
-    """Test WeaviateBackend initialization."""
-    mock_client = MagicMock()
-    mock_client.is_ready.return_value = True
-    _mock_weaviate.Client.return_value = mock_client
-
-    config = VectorStoreConfig(
-        backend=VectorStoreBackend.WEAVIATE,
-        weaviate_url="http://localhost:8080",
-        class_name="Document",
-        dimension=1536,
-    )
-
-    backend = WeaviateBackend(config)
-
-    assert backend.class_name == "Document"
-    mock_client.is_ready.assert_called_once()
-
-
-def test_weaviate_backend_upsert_embeddings():
-    """Test WeaviateBackend upsert_embeddings."""
-    mock_client = MagicMock()
-    mock_client.is_ready.return_value = True
-    _mock_weaviate.Client.return_value = mock_client
-
-    config = VectorStoreConfig(
-        backend=VectorStoreBackend.WEAVIATE,
-        weaviate_url="http://localhost:8080",
-        class_name="Document",
-    )
-
-    backend = WeaviateBackend(config)
-
-    ids = [1, 2, 3]
-    vectors = [[0.1, 0.2, 0.3], [0.4, 0.5, 0.6], [0.7, 0.8, 0.9]]
-    metadatas = [{"text": "doc a"}, {"text": "doc b"}, {"text": "doc c"}]
-
-    import asyncio
-
-    asyncio.run(backend.upsert_embeddings(ids, vectors, metadatas))
-
-    # upsert_embeddings commits via the Weaviate BATCH API (one batched commit),
-    # not a per-vector data_object.create round-trip. The objects are staged with
-    # ``batch.add_data_object`` inside ``with client.batch as batch:``.
-    batch_ctx = mock_client.batch.__enter__.return_value
-    assert batch_ctx.add_data_object.call_count == 3
-    assert mock_client.data_object.create.call_count == 0
-
-
-def test_weaviate_backend_search():
-    """Test WeaviateBackend search."""
-    mock_client = MagicMock()
-    mock_client.is_ready.return_value = True
-
-    # The implementation chains: .get().with_additional().with_near_vector().with_limit().do()
-    mock_query_builder = MagicMock()
-    mock_client.query.get.return_value = mock_query_builder
-    mock_query_builder.with_additional.return_value = mock_query_builder
-    mock_query_builder.with_near_vector.return_value = mock_query_builder
-    mock_query_builder.with_limit.return_value = mock_query_builder
-    mock_query_builder.do.return_value = {
-        "data": {
-            "Get": {
-                "Document": [
-                    {"id": "1", "text": "doc a", "_additional": {"distance": 0.05}},
-                    {"id": "2", "text": "doc b", "_additional": {"distance": 0.13}},
-                ]
-            }
-        }
-    }
-    _mock_weaviate.Client.return_value = mock_client
-
-    config = VectorStoreConfig(
-        backend=VectorStoreBackend.WEAVIATE,
-        weaviate_url="http://localhost:8080",
-        class_name="Document",
-    )
-
-    backend = WeaviateBackend(config)
-
-    query_vector = [0.1, 0.2, 0.3]
-    import asyncio
-
-    results = asyncio.run(backend.search(query_vector, k=2))
-
-    assert len(results) == 2
-    assert results[0].id == 1
-    assert results[0].score == pytest.approx(0.95)
-
-
 # VectorStoreAdapter Integration Tests
 
 
@@ -306,42 +209,7 @@ def test_vectorstore_adapter_pinecone_init():
     assert isinstance(adapter._store, PineconeBackend)
 
 
-def test_vectorstore_adapter_weaviate_init():
-    """Test VectorStoreAdapter with Weaviate backend."""
-    mock_client = MagicMock()
-    mock_client.is_ready.return_value = True
-    _mock_weaviate.Client.return_value = mock_client
-
-    config = VectorStoreConfig(
-        backend=VectorStoreBackend.WEAVIATE,
-        weaviate_url="http://localhost:8080",
-        class_name="Document",
-        dimension=1536,
-    )
-
-    adapter = VectorStoreAdapter(config)
-
-    assert adapter.backend == VectorStoreBackend.WEAVIATE
-    assert isinstance(adapter._store, WeaviateBackend)
-
-
 # Error Handling Tests
-
-
-def test_weaviate_backend_connection_error():
-    """Test WeaviateBackend handles connection errors."""
-    mock_client = MagicMock()
-    mock_client.is_ready.return_value = False
-    _mock_weaviate.Client.return_value = mock_client
-
-    config = VectorStoreConfig(
-        backend=VectorStoreBackend.WEAVIATE,
-        weaviate_url="http://invalid-host:8080",
-        class_name="Document",
-    )
-
-    with pytest.raises(RuntimeError, match="not ready"):
-        WeaviateBackend(config)
 
 
 def test_vector_store_metric_validation():

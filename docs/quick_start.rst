@@ -5,8 +5,13 @@ Quick Start
 Installation
 ============
 
-Not on PyPI yet: install from a clone, with Python 3.12, 3.13 or 3.14 and a
-Rust toolchain.
+With Python 3.12, 3.13 or 3.14:
+
+.. code-block:: bash
+
+   pip install kumbukumbu-rag
+
+From a clone, with a Rust toolchain:
 
 .. code-block:: bash
 
@@ -157,12 +162,22 @@ Querying
    # Basic query (uses QueryConfig.default_k when k is omitted)
    results = await rag.query("search term", k=5)
 
-   # With metadata filters (exact-match, applied client-side)
+   # With metadata filters (exact match, applied before the best k are taken)
    results = await rag.query(
        "search term",
        k=5,
        filters={"category": "example"},
    )
+
+Replacing and Deleting
+----------------------
+
+.. code-block:: python
+
+   # The same id: the previous text is not found any more
+   await rag.ingest([DocumentInput(id="unique-id", text="The new text")])
+
+   await rag.delete("unique-id")
 
 Processing Results
 ------------------

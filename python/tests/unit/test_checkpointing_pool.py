@@ -3,6 +3,8 @@ to a single connection leased from the pool and retained after it is returned.""
 
 from __future__ import annotations
 
+import asyncio
+
 import pytest
 
 from kumbukumbu_rag.rag import checkpointing as cp
@@ -62,3 +64,17 @@ async def test_checkpointer_bound_to_pool_not_leased_connection(monkeypatch):
     assert mgr.checkpointer.conn is pool
     # It did NOT borrow a connection at construction time and retain it.
     assert pool.leased == 0
+
+
+async def test_two_callers_at_once_open_one_pool(monkeypatch):
+    pools = []
+
+    class _SlowPool(_FakePool):
+        async def open(self, wait=True):
+            await asyncio.sleep(0.01)
+
+    monkeypatch.setattr(cp, "AsyncConnectionPool", lambda **kw: pools.append(_SlowPool(**kw)) or pools[-1])
+    monkeypatch.setattr(cp, "AsyncPostgresSaver", _FakeSaver)
+    mgr = cp.CheckpointManager(db_uri="postgresql://x/y", pool_size=2)
+    await asyncio.gather(mgr.initialize(), mgr.initialize())
+    assert len(pools) == 1

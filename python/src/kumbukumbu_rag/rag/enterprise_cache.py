@@ -1,5 +1,5 @@
 """
-Enterprise Caching System - Multi-level caching for sub-second RAG performance
+Multi-level cache of the RAG pipeline: answers, embeddings, LLM responses.
 """
 
 import asyncio
@@ -9,6 +9,7 @@ import inspect
 import json
 import logging
 import os
+import re
 import time
 import uuid
 from collections import OrderedDict
@@ -89,14 +90,18 @@ def _deserialize_cache_entry(raw: str) -> "CacheEntry":
     )
 
 
-# Try to import aiofiles for async I/O
-try:
-    import aiofiles
+# Words that turn a question around while leaving its embedding almost the same.
+_NEGATIONS = frozenset("no not never without cannot non ne n pas sans jamais aucun aucune".split())
 
-    HAS_AIOFILES = True
-except ImportError:  # pragma: no cover - aiofiles is installed in dev environment
-    HAS_AIOFILES = False
-    logger.warning("aiofiles not available - disk cache operations will be synchronous")
+#: What :meth:`EnterpriseCache.cache_batch` stores, and the prefix of its files.
+CACHE_TYPES = ("query", "embedding", "llm")
+
+
+def _facts(question: str) -> List[str]:
+    """What two questions must have in common, however alike they are otherwise:
+    their numbers and their negations. "Sales in 2023" is not "Sales in 2024"."""
+    words = re.findall(r"\w+", question)
+    return sorted(w for w in words if w in _NEGATIONS or any(c.isdigit() for c in w))
 
 
 @dataclass
@@ -124,17 +129,17 @@ class CacheEntry:
 
 class EnterpriseCache:
     """
-    Multi-level enterprise caching system for RAG performance optimization.
+    Cache of one tenant and application: answers to the same question, embeddings
+    and LLM responses, in memory (LRU) and on disk.
 
-    Features:
-    - Query response caching (exact matches)
-    - Semantic similarity caching (similar queries) with ANN optimization
-    - Document embedding caching
-    - LLM response caching
-    - Automatic cache warming
-    - Batch operations for efficient bulk processing
-    - Async I/O for non-blocking disk operations
-    - LRU eviction strategy with performance metrics
+    With an ``embedder``, a question close enough to one already answered gets its
+    answer too (``similarity_threshold``), if both have the same numbers and
+    negations. ``embedder`` is any object with ``embed_query(text)``, or
+    ``async aembed_query(text)``. Without one, only the same question matches.
+
+    The files hold questions, answers and passages in clear: ``cache_dir`` is made
+    readable by its owner only. A directory that cannot be written leaves the
+    cache in memory.
     """
 
     def __init__(
@@ -143,7 +148,7 @@ class EnterpriseCache:
         max_memory_entries: int = 1000,
         enable_disk_cache: bool = True,
         enable_semantic_cache: bool = True,
-        similarity_threshold: float = 0.85,
+        similarity_threshold: float = 0.95,
         max_semantic_cache_size: int = 500,
         tenant_id: str = "default_tenant",
         app_id: str = "default_app",
@@ -151,20 +156,31 @@ class EnterpriseCache:
         max_disk_files: Optional[int] = None,
         disk_cleanup_interval_s: Optional[float] = None,
         disk_tmp_max_age_s: Optional[float] = None,
+        embedder: Any = None,
     ):
         # Enforce mandatory tenant context
         if not tenant_id or not app_id:
             raise ValueError("Tenant ID and App ID are required for isolation")
         self.tenant_id = tenant_id
         self.app_id = app_id
+        # As JSON: joined by a separator, ``a`` / ``b:c`` and ``a:b`` / ``c`` would
+        # be one scope, and read each other's answers.
+        self._scope = json.dumps([tenant_id, app_id])
+        self._scope_digest = hashlib.sha256(self._scope.encode()).hexdigest()[:32]
 
         self.cache_dir = Path(cache_dir)
-        self.cache_dir.mkdir(parents=True, exist_ok=True)
+        if enable_disk_cache:
+            try:
+                self.cache_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+            except OSError as e:
+                logger.warning("No disk cache, %s cannot be made: %s", self.cache_dir, e)
+                enable_disk_cache = False
 
         self.max_memory_entries = max_memory_entries
         self.max_semantic_cache_size = max_semantic_cache_size
         self.enable_disk_cache = enable_disk_cache
-        self.enable_semantic_cache = enable_semantic_cache
+        self.embedder = embedder
+        self.enable_semantic_cache = enable_semantic_cache and embedder is not None
         self.similarity_threshold = similarity_threshold
 
         # Disk-cache bounds: kwarg > env > named default.
@@ -225,6 +241,7 @@ class EnterpriseCache:
         # mode, limits, ...) is identical — the query embedding alone ignores
         # context and would otherwise leak answers across domains/configs.
         self.semantic_context: Dict[str, str] = {}  # query_key -> context sig
+        self.semantic_facts: Dict[str, List[str]] = {}  # query_key -> see _facts
 
         # Cache statistics with timing metrics
         self.stats = {
@@ -262,16 +279,40 @@ class EnterpriseCache:
         else:
             content = str(data)
 
-        return hashlib.md5(content.encode(), usedforsecurity=False).hexdigest()
+        return hashlib.sha256(content.encode()).hexdigest()
 
     def _tenant_key(self, raw_key: str) -> str:
         """Prefix a raw cache key with tenant and app identity to prevent cross-tenant leaks."""
-        return f"{self.tenant_id}:{self.app_id}:{raw_key}"
+        return f"{self._scope}:{raw_key}"
+
+    @staticmethod
+    def _question(query: str) -> str:
+        """The question itself: no case, no closing ``?`` or ``!``, single spaces.
+        Elsewhere the two mean something: ``a != b`` is not ``a = b``."""
+        return " ".join(query.lower().split()).rstrip("?! ")
 
     def _normalize_query(self, query: str) -> str:
         """Normalize query for better cache hits, scoped by tenant."""
-        normalized = query.lower().strip().replace("?", "").replace("!", "")
-        return f"{self.tenant_id}:{self.app_id}:{normalized}"
+        return f"{self._scope}:{self._question(query)}"
+
+    @staticmethod
+    def _live(cache_dict: "OrderedDict[str, CacheEntry]", key: str) -> Optional[CacheEntry]:
+        """The entry of ``key`` unless it expired, now the most recently used."""
+        entry = cache_dict.get(key)
+        if entry is None:
+            return None
+        if entry.is_expired():
+            del cache_dict[key]
+            return None
+        entry.access()
+        cache_dict.move_to_end(key)
+        return entry
+
+    def _keep(self, cache_dict: "OrderedDict[str, CacheEntry]", key: str, entry: CacheEntry) -> None:
+        """Hold an entry in memory, within the limits."""
+        cache_dict[key] = entry
+        cache_dict.move_to_end(key)
+        self._cleanup_memory_cache(cache_dict)
 
     def _cleanup_memory_cache(self, cache_dict: OrderedDict[str, CacheEntry], max_size: Optional[int] = None):
         """Remove expired entries and enforce size limits with LRU eviction"""
@@ -289,17 +330,12 @@ class EnterpriseCache:
             oldest_key = next(iter(cache_dict))
             del cache_dict[oldest_key]
 
-    async def _cleanup_memory_cache_async(
-        self, cache_dict: OrderedDict[str, CacheEntry], max_size: Optional[int] = None
-    ):
-        """Async version of cleanup - runs in background"""
-        await asyncio.to_thread(self._cleanup_memory_cache, cache_dict, max_size)
-
     def _disk_path(self, key: str, cache_type: str) -> Path:
-        """The file of an entry. The key is hashed: it holds the tenant and the
-        application, whose characters a file name may not carry (Windows refuses
-        the ``:`` between them)."""
-        return self.cache_dir / f"{cache_type}_{hashlib.sha256(key.encode()).hexdigest()}.json"
+        """The file of an entry. The tenant and the key are hashed: their characters
+        may not all go in a file name (Windows refuses ``:``). The tenant is there
+        whatever the key: the directory is shared."""
+        digest = hashlib.sha256(key.encode()).hexdigest()
+        return self.cache_dir / f"{cache_type}_{self._scope_digest}{digest}.json"
 
     def _disk_tmp_path(self, cache_file: Path) -> Path:
         """Unique same-directory temp path for an atomic write. The ``.tmp``
@@ -327,8 +363,9 @@ class EnterpriseCache:
             cache_file = self._disk_path(key, cache_type)
             tmp_file = self._disk_tmp_path(cache_file)
             try:
-                with open(tmp_file, "w", encoding="utf-8") as f:
-                    f.write(_serialize_cache_entry(entry))
+                data = _serialize_cache_entry(entry)
+                with open(tmp_file, "w", encoding="utf-8", opener=lambda name, flags: os.open(name, flags, 0o600)) as f:
+                    f.write(data)
                 os.replace(tmp_file, cache_file)
             except BaseException:
                 self._unlink_disk_entry(tmp_file)
@@ -340,36 +377,9 @@ class EnterpriseCache:
             logger.warning(f"Failed to save cache to disk: {e}")
 
     async def _save_to_disk_async(self, key: str, entry: CacheEntry, cache_type: str):
-        """Save cache entry to disk (asynchronous with aiofiles, atomic tmp+rename)"""
-        if not self.enable_disk_cache:
-            return
-
-        try:
-            start_time = time.perf_counter()
-            cache_file = self._disk_path(key, cache_type)
-
-            if HAS_AIOFILES:
-                # Use aiofiles for async I/O; publish atomically via os.replace
-                # (metadata-only, cheap enough to stay on the loop).
-                data = _serialize_cache_entry(entry)
-                tmp_file = self._disk_tmp_path(cache_file)
-                try:
-                    async with aiofiles.open(tmp_file, "w", encoding="utf-8") as f:
-                        await f.write(data)
-                    os.replace(tmp_file, cache_file)
-                except BaseException:
-                    self._unlink_disk_entry(tmp_file)
-                    raise
-                self._record_disk_entry(cache_file, entry)
-            else:
-                # Fallback to thread-based async
-                await asyncio.to_thread(self._save_to_disk, key, entry, cache_type)
-                return
-
-            disk_io_ms = (time.perf_counter() - start_time) * 1000
-            entry.disk_io_ms = disk_io_ms
-        except Exception as e:
-            logger.warning(f"Failed to save cache to disk async: {e}")
+        """Save cache entry to disk, on a thread."""
+        if self.enable_disk_cache:
+            await asyncio.to_thread(self._save_to_disk, key, entry, cache_type)
 
     def _load_from_disk(self, key: str, cache_type: str) -> Optional[CacheEntry]:
         """Load cache entry from disk (synchronous)"""
@@ -396,38 +406,10 @@ class EnterpriseCache:
         return None
 
     async def _load_from_disk_async(self, key: str, cache_type: str) -> Optional[CacheEntry]:
-        """Load cache entry from disk (asynchronous with aiofiles)"""
+        """Load cache entry from disk, on a thread."""
         if not self.enable_disk_cache:
             return None
-
-        try:
-            start_time = time.perf_counter()
-            cache_file = self._disk_path(key, cache_type)
-
-            if not cache_file.exists():
-                return None
-
-            if HAS_AIOFILES:
-                # Use aiofiles for async I/O
-                async with aiofiles.open(cache_file, "r", encoding="utf-8") as f:
-                    data = await f.read()
-                entry = _deserialize_cache_entry(data)
-            else:
-                # Fallback to thread-based async
-                return await asyncio.to_thread(self._load_from_disk, key, cache_type)
-
-            if entry and not entry.is_expired():
-                disk_io_ms = (time.perf_counter() - start_time) * 1000
-                entry.disk_io_ms = disk_io_ms
-                self.stats["disk_hits"] += 1
-                return entry
-            elif entry:
-                # Remove expired disk cache
-                self._unlink_disk_entry(cache_file)
-        except Exception as e:
-            logger.warning(f"Failed to load cache from disk async: {e}")
-
-        return None
+        return await asyncio.to_thread(self._load_from_disk, key, cache_type)
 
     def _embed_query_cached(self, normalized_query: str) -> List[float]:
         """Return the embedding of a NORMALIZED query, computing it at most
@@ -443,9 +425,7 @@ class EnterpriseCache:
         if cached is not None:
             self.query_embeddings.move_to_end(normalized_query)
             return cached
-        from .embeddings import get_embeddings_model
-
-        emb = get_embeddings_model().embed_query(normalized_query)
+        emb = self.embedder.embed_query(normalized_query)
         self._store_query_embedding(normalized_query, emb)
         return cast(List[float], emb)
 
@@ -457,21 +437,13 @@ class EnterpriseCache:
             self.query_embeddings.popitem(last=False)
 
     async def _embed_query_uncached_async(self, normalized_query: str) -> List[float]:
-        """Compute one query embedding without blocking the event loop.
-
-        Prefers a native async backend when the embedder exposes an
-        ``aembed_query`` coroutine (detected by introspection); otherwise the
-        synchronous ``embed_query`` runs in a worker thread. Model acquisition
-        itself is also offloaded — first-call model loading can block for
-        seconds.
-        """
-        from .embeddings import get_embeddings_model
-
-        model = await asyncio.to_thread(get_embeddings_model)
-        aembed = getattr(model, "aembed_query", None)
+        """Compute one query embedding without blocking the event loop: by the
+        embedder's ``aembed_query`` coroutine when it has one, else by its
+        ``embed_query`` on a thread."""
+        aembed = getattr(self.embedder, "aembed_query", None)
         if aembed is not None and inspect.iscoroutinefunction(aembed):
             return cast(List[float], await aembed(normalized_query))
-        return cast(List[float], await asyncio.to_thread(model.embed_query, normalized_query))
+        return cast(List[float], await asyncio.to_thread(self.embedder.embed_query, normalized_query))
 
     async def _embed_query_cached_async(self, normalized_query: str) -> List[float]:
         """Async counterpart of :meth:`_embed_query_cached` with per-query
@@ -491,7 +463,14 @@ class EnterpriseCache:
         if inflight is not None:
             # shield: a cancelled WAITER must not cancel the shared future the
             # leader still intends to resolve for everyone else.
-            return cast(List[float], await asyncio.shield(inflight))
+            try:
+                return cast(List[float], await asyncio.shield(inflight))
+            except asyncio.CancelledError:
+                task = asyncio.current_task()
+                if not inflight.cancelled() or (task is not None and task.cancelling()):
+                    raise
+            # The LEADER was cancelled, not this caller: compute it here.
+            return await self._embed_query_cached_async(normalized_query)
 
         fut: asyncio.Future = asyncio.get_running_loop().create_future()
         self._embed_inflight[normalized_query] = fut
@@ -568,9 +547,8 @@ class EnterpriseCache:
         entry = CacheEntry(data=cached_payload, timestamp=time.time(), ttl=ttl)
         entry.set_ms = (time.perf_counter() - start_time) * 1000
 
-        self.query_cache[key] = entry
+        self._keep(self.query_cache, key, entry)
         await self._save_to_disk_async(key, entry, "query")
-        self._cleanup_memory_cache(self.query_cache)
 
         # Populate the SEMANTIC cache with the REAL response (only valid,
         # complete responses) so semantic lookups serve genuine answers — not
@@ -579,27 +557,32 @@ class EnterpriseCache:
         # also record the context signature so the read path can reject a
         # near-embedding match whose context differs. Best-effort embedding.
         if self.enable_semantic_cache and self._is_valid_response(response):
-            normalized = self._normalize_query(query)
+            question = self._question(query)
             sem_key = self._composite_query_key(query, context)
+            try:
+                # Reuse the query embedding (warmed or computed by a prior read).
+                # Await the async path — a cold embed here must not block the loop.
+                embedding = await self._embed_query_cached_async(question)
+            except Exception as e:
+                logger.debug(f"Failed to index semantic embedding: {e}")
+                return
             self.semantic_cache[sem_key] = CacheEntry(
                 data=copy.deepcopy(response),
                 timestamp=time.time(),
                 ttl=ttl,
             )
+            self.semantic_index[sem_key] = embedding
             self.semantic_context[sem_key] = self._context_signature(context)
-            if sem_key not in self.semantic_index:
-                try:
-                    # Reuse the normalized-query embedding (warmed or computed
-                    # by a prior read) instead of re-embedding under the
-                    # composite key. Await the async path — a cold embed here
-                    # must not block the event loop.
-                    self.semantic_index[sem_key] = await self._embed_query_cached_async(normalized)
-                except Exception as e:
-                    logger.debug(f"Failed to index semantic embedding: {e}")
+            self.semantic_facts[sem_key] = _facts(question)
             self._cleanup_memory_cache(self.semantic_cache, self.max_semantic_cache_size)
             self._prune_semantic_sidecars()
 
         logger.debug(f"Cached query response: {query[:50]}...")
+
+    def _cache_of(self, cache_type: str) -> "OrderedDict[str, CacheEntry]":
+        if cache_type not in CACHE_TYPES:
+            raise ValueError(f"cache_type must be one of {', '.join(CACHE_TYPES)}, got {cache_type!r}")
+        return {"query": self.query_cache, "embedding": self.embedding_cache, "llm": self.llm_cache}[cache_type]
 
     async def cache_batch(
         self, items: List[tuple[str, Dict[str, Any]]], cache_type: str = "query", ttl: float = 3600.0
@@ -615,68 +598,48 @@ class EnterpriseCache:
         Returns:
             Number of items cached
         """
+        cache_dict = self._cache_of(cache_type)
         self.stats["batch_operations"] += 1
         cached_count = 0
 
         for key, data in items:
             try:
                 start_time = time.perf_counter()
-                entry = CacheEntry(data=data, timestamp=time.time(), ttl=ttl)
+                entry = CacheEntry(data=copy.deepcopy(data), timestamp=time.time(), ttl=ttl)
                 entry.set_ms = (time.perf_counter() - start_time) * 1000
-
-                # Select appropriate cache
-                if cache_type == "query":
-                    self.query_cache[key] = entry
-                elif cache_type == "embedding":
-                    self.embedding_cache[key] = entry
-                elif cache_type == "llm":
-                    self.llm_cache[key] = entry
-
-                # Async disk save
+                self._keep(cache_dict, key, entry)
                 await self._save_to_disk_async(key, entry, cache_type)
                 cached_count += 1
             except Exception as e:
                 logger.warning(f"Failed to cache batch item: {e}")
 
-        # Cleanup after batch
-        if cache_type == "query":
-            await self._cleanup_memory_cache_async(self.query_cache)
-        elif cache_type == "embedding":
-            await self._cleanup_memory_cache_async(self.embedding_cache)
-        elif cache_type == "llm":
-            await self._cleanup_memory_cache_async(self.llm_cache)
-
         logger.info(f"Cached {cached_count}/{len(items)} batch items")
         return cached_count
 
     def _query_lookup_keys(self, query: str, context: Optional[Dict[str, Any]]) -> tuple[str, str]:
-        """Return ``(cache_key, normalized_query)`` for a query lookup."""
+        """Return ``(cache_key, question)`` for a query lookup."""
         if context is not None:
-            return self._composite_query_key(query, context), self._normalize_query(query)
-        normalized_query = self._normalize_query(query)
-        return self._generate_key(normalized_query), normalized_query
+            return self._composite_query_key(query, context), self._question(query)
+        return self._generate_key(self._normalize_query(query)), self._question(query)
 
     def _query_memory_hit(self, key: str, query: str, start_time: float) -> Optional[Dict[str, Any]]:
         """Return a deepcopy of a live memory-cache entry, or None (evicting if expired)."""
-        if key in self.query_cache:
-            entry = self.query_cache[key]
-            if not entry.is_expired():
-                entry.access()
-                entry.get_ms = (time.perf_counter() - start_time) * 1000
-                self.stats["hits"] += 1
-                self._update_timing_stats(entry)
-                logger.debug(f"Cache HIT (memory): {query[:50]}...")
-                # Defensive copy: the caller (RAGPipeline.query) mutates the
-                # response (adds response_time / cache_hit / …); returning the
-                # shared entry.data would corrupt every future hit.
-                return cast(Dict[str, Any], copy.deepcopy(entry.data))
-            del self.query_cache[key]
-        return None
+        entry = self._live(self.query_cache, key)
+        if entry is None:
+            return None
+        entry.get_ms = (time.perf_counter() - start_time) * 1000
+        self.stats["hits"] += 1
+        self._update_timing_stats(entry)
+        logger.debug(f"Cache HIT (memory): {query[:50]}...")
+        # Defensive copy: the caller (RAGPipeline.query) mutates the
+        # response (adds response_time / cache_hit / …); returning the
+        # shared entry.data would corrupt every future hit.
+        return cast(Dict[str, Any], copy.deepcopy(entry.data))
 
     def _promote_disk_entry(self, key: str, entry: "CacheEntry", query: str, start_time: float) -> Dict[str, Any]:
         entry.access()
         entry.get_ms = (time.perf_counter() - start_time) * 1000
-        self.query_cache[key] = entry  # Promote to memory
+        self._keep(self.query_cache, key, entry)  # Promote to memory
         self.stats["hits"] += 1
         self._update_timing_stats(entry)
         logger.debug(f"Cache HIT (disk): {query[:50]}...")
@@ -779,45 +742,22 @@ class EnterpriseCache:
             Dictionary mapping keys to cached data (None if not found)
         """
         results: Dict[str, Any] = {}
-
-        # Select appropriate cache
-        if cache_type == "query":
-            cache_dict = self.query_cache
-        elif cache_type == "embedding":
-            cache_dict = self.embedding_cache
-        elif cache_type == "llm":
-            cache_dict = self.llm_cache
-        else:
-            return results
-
-        # Retrieve from memory cache
+        cache_dict = self._cache_of(cache_type)
         for key in keys:
-            if key in cache_dict:
-                entry = cache_dict[key]
-                if not entry.is_expired():
+            entry = self._live(cache_dict, key)
+            if entry is None:
+                entry = await self._load_from_disk_async(key, cache_type)
+                if entry:
                     entry.access()
-                    results[key] = entry.data
-                    self.stats["hits"] += 1
-                else:
-                    del cache_dict[key]
-                    results[key] = None
-            else:
-                # Try disk cache asynchronously
-                stored = await self._load_from_disk_async(key, cache_type)
-                if stored:
-                    stored.access()
-                    cache_dict[key] = stored  # Promote to memory
-                    results[key] = stored.data
-                    self.stats["hits"] += 1
-                else:
-                    results[key] = None
-                    self.stats["misses"] += 1
-
+                    self._keep(cache_dict, key, entry)  # Promote to memory
+            self.stats["hits" if entry else "misses"] += 1
+            results[key] = copy.deepcopy(entry.data) if entry else None
         return results
 
     def _update_timing_stats(self, entry: CacheEntry):
         """Update average timing statistics"""
-        total = self.stats["hits"] + self.stats["misses"]
+        # Of the hits alone: a miss has no entry to time.
+        total = self.stats["hits"]
         if total > 0:
             self.stats["avg_get_ms"] = (self.stats["avg_get_ms"] * (total - 1) + entry.get_ms) / total
             self.stats["avg_set_ms"] = (self.stats["avg_set_ms"] * (total - 1) + entry.set_ms) / total
@@ -863,8 +803,7 @@ class EnterpriseCache:
         want_sig: str,
         q_emb: Optional[List[float]],
     ) -> Optional[Dict[str, Any]]:
-        """Scan cached entries for a semantically similar query (ANN first,
-        keyword Jaccard fallback).
+        """Scan cached entries for a semantically similar query.
 
         Candidates are restricted to entries whose stored retrieval/generation
         context signature is IDENTICAL to this query's before comparing query
@@ -873,89 +812,44 @@ class EnterpriseCache:
         different domain, quality mode, or limit.
 
         ``q_emb`` is the pre-computed embedding of the (normalized) query, or
-        ``None`` when embedding failed/was unavailable — then only the keyword
-        fallback runs.
+        ``None`` when embedding failed: nothing matches then. Counting the words
+        two questions share would not do instead: "does A beat B" and "does B
+        beat A" share them all.
         """
-        # Try embedding-based similarity for better accuracy
-        try:
-            if q_emb is None:
-                raise ValueError("no query embedding available")
-            import numpy as np
+        if q_emb is None:
+            return None
+        import numpy as np
 
-            q_emb_array = np.array(q_emb)
-
-            best: Tuple[Optional[CacheEntry], float] = (None, 0.0)
-
-            # Collect expired keys during iteration and delete them after
-            # the loop — mutating ``semantic_index`` mid-iteration raises
-            # ``RuntimeError: dictionary changed size during iteration``.
-            expired_keys: List[str] = []
-
-            # Use ANN index for faster similarity search
-            for cached_key, cached_emb in self.semantic_index.items():
-                if cached_key not in self.semantic_cache:
-                    continue
-                # Context gate: skip entries from a different retrieval/
-                # generation context BEFORE the embedding comparison.
-                if self.semantic_context.get(cached_key, "") != want_sig:
-                    continue
-
-                entry = self.semantic_cache[cached_key]
-                if entry.is_expired():
-                    expired_keys.append(cached_key)
-                    continue
-
-                # Cosine similarity with cached embedding
-                c_emb_array = np.array(cached_emb)
-                denom = (np.linalg.norm(q_emb_array) * np.linalg.norm(c_emb_array)) or 1.0
-                sim = float(np.dot(q_emb_array, c_emb_array) / denom)
-
-                if sim > best[1]:
-                    best = (entry, sim)
-
-            # Evict expired entries from ALL sidecars, not just the ANN index —
-            # a leftover semantic_index/semantic_context key turns every lookup
-            # into an unbounded scan over dead entries.
-            for k in expired_keys:
-                self.semantic_index.pop(k, None)
-                self.semantic_context.pop(k, None)
-                self.semantic_cache.pop(k, None)
-
-            if best[0] and best[1] >= self.similarity_threshold and self._is_valid_response(best[0].data):
-                best[0].access()
-                return cast(Dict[str, Any], copy.deepcopy(best[0].data))  # defensive copy (see get_cached_response)
-        except Exception as e:
-            logger.debug(f"Semantic cache ANN lookup failed: {e}")
-
-        # Fallback: keyword Jaccard similarity — same context gate applies.
-        query_words = set(query.split())
-        for cached_key, entry in self.semantic_cache.items():
-            if entry.is_expired():
+        wanted = np.asarray(q_emb, dtype=float)
+        wanted_facts = _facts(query)
+        best: Tuple[Optional[str], float] = (None, 0.0)
+        for key, embedding in self.semantic_index.items():
+            entry = self.semantic_cache.get(key)
+            if entry is None or entry.is_expired() or not self._is_valid_response(entry.data):
                 continue
-            if self.semantic_context.get(cached_key, "") != want_sig:
+            # Another context, another number or a negation: another question,
+            # however close the two embeddings are.
+            if self.semantic_context.get(key, "") != want_sig or self.semantic_facts.get(key) != wanted_facts:
                 continue
-            cached_words = set(cached_key.split())
-            similarity = len(query_words & cached_words) / max(1, len(query_words | cached_words))
-            if similarity >= self.similarity_threshold and self._is_valid_response(entry.data):
-                entry.access()
-                return cast(Dict[str, Any], copy.deepcopy(entry.data))  # defensive copy
-        return None
+            other = np.asarray(embedding, dtype=float)
+            if other.shape != wanted.shape:
+                continue
+            norms = float(np.linalg.norm(wanted) * np.linalg.norm(other))
+            similarity = float(np.dot(wanted, other)) / norms if norms else 0.0
+            if similarity > best[1]:
+                best = (key, similarity)
+
+        if best[0] is None or best[1] < self.similarity_threshold:
+            return None
+        found = self._live(self.semantic_cache, best[0])
+        return copy.deepcopy(found.data) if found else None  # defensive copy (see get_cached_response)
 
     def _prune_semantic_sidecars(self) -> None:
-        """Drop ``semantic_index`` AND ``semantic_context`` entries whose
-        ``semantic_cache`` entry was evicted/expired, so both sidecars stay
-        bounded to LIVE semantic-cache entries.
-
-        Warm-only embeddings live in the already-bounded ``query_embeddings``
-        cache (not ``semantic_index``) since the warm-cache contract moved, so
-        pruning ``semantic_index`` to live keys no longer drops any warm data —
-        it just stops the index from accumulating dead keys forever (which
-        turned every semantic read into an unbounded scan)."""
-        live = set(self.semantic_cache.keys())
-        for k in [k for k in self.semantic_context if k not in live]:
-            self.semantic_context.pop(k, None)
-        for k in [k for k in self.semantic_index if k not in live]:
-            self.semantic_index.pop(k, None)
+        """Drop what the sidecars hold of entries evicted from ``semantic_cache``:
+        every semantic read goes through them."""
+        for sidecar in (self.semantic_index, self.semantic_context, self.semantic_facts):
+            for key in [k for k in sidecar if k not in self.semantic_cache]:
+                del cast(Dict[str, Any], sidecar)[key]
 
     async def cache_embedding(self, text: str, embedding: List[float], ttl: float = 86400.0):
         """Cache text embedding (24h TTL).
@@ -964,51 +858,34 @@ class EnterpriseCache:
         :meth:`_save_to_disk_async` to avoid blocking the event loop.
         """
         key = self._tenant_key(self._generate_key(text))
-        entry = CacheEntry(data=embedding, timestamp=time.time(), ttl=ttl)
+        entry = CacheEntry(data=list(embedding), timestamp=time.time(), ttl=ttl)
 
-        self.embedding_cache[key] = entry
+        self._keep(self.embedding_cache, key, entry)
         await self._save_to_disk_async(key, entry, "embedding")
-        self._cleanup_memory_cache(self.embedding_cache)
 
     def get_cached_embedding(self, text: str) -> Optional[List[float]]:
         """Get cached embedding for text"""
         key = self._tenant_key(self._generate_key(text))
-
-        if key in self.embedding_cache:
-            entry = self.embedding_cache[key]
-            if not entry.is_expired():
-                entry.access()
-                return cast(List[float], entry.data)
-            else:
-                del self.embedding_cache[key]
-
-        # Check disk cache
-        stored = self._load_from_disk(key, "embedding")
-        if stored:
-            stored.access()
-            self.embedding_cache[key] = stored
-            return cast(List[float], stored.data)
-
-        return None
+        entry = self._live(self.embedding_cache, key)
+        if entry is None:
+            entry = self._load_from_disk(key, "embedding")
+            if entry is None:
+                return None
+            entry.access()
+            self._keep(self.embedding_cache, key, entry)
+        return list(entry.data)
 
     async def get_cached_embedding_async(self, text: str) -> Optional[List[float]]:
         """Async embedding cache lookup — awaits the disk read on a miss."""
         key = self._tenant_key(self._generate_key(text))
-
-        if key in self.embedding_cache:
-            entry = self.embedding_cache[key]
-            if not entry.is_expired():
-                entry.access()
-                return cast(List[float], entry.data)
-            del self.embedding_cache[key]
-
-        stored = await self._load_from_disk_async(key, "embedding")
-        if stored:
-            stored.access()
-            self.embedding_cache[key] = stored
-            return cast(List[float], stored.data)
-
-        return None
+        entry = self._live(self.embedding_cache, key)
+        if entry is None:
+            entry = await self._load_from_disk_async(key, "embedding")
+            if entry is None:
+                return None
+            entry.access()
+            self._keep(self.embedding_cache, key, entry)
+        return list(entry.data)
 
     # Convenience: query-specific embedding cache helpers
     async def cache_query_embedding(self, query: str, embedding: List[float], ttl: float = 86400.0):
@@ -1040,51 +917,32 @@ class EnterpriseCache:
 
         entry = CacheEntry(data=response, timestamp=time.time(), ttl=ttl)
 
-        self.llm_cache[key] = entry
+        self._keep(self.llm_cache, key, entry)
         await self._save_to_disk_async(key, entry, "llm")
-        self._cleanup_memory_cache(self.llm_cache)
 
     def get_cached_llm_response(self, prompt: str, model_params: Dict[str, Any]) -> Optional[str]:
         """Get cached LLM response"""
-        cache_key = {"prompt": prompt, "params": model_params}
-        key = self._tenant_key(self._generate_key(cache_key))
-
-        if key in self.llm_cache:
-            entry = self.llm_cache[key]
-            if not entry.is_expired():
-                entry.access()
-                return cast(str, entry.data)
-            else:
-                del self.llm_cache[key]
-
-        # Check disk cache
-        stored = self._load_from_disk(key, "llm")
-        if stored:
-            stored.access()
-            self.llm_cache[key] = stored
-            return cast(str, stored.data)
-
-        return None
+        key = self._tenant_key(self._generate_key({"prompt": prompt, "params": model_params}))
+        entry = self._live(self.llm_cache, key)
+        if entry is None:
+            entry = self._load_from_disk(key, "llm")
+            if entry is None:
+                return None
+            entry.access()
+            self._keep(self.llm_cache, key, entry)
+        return cast(str, entry.data)
 
     async def get_cached_llm_response_async(self, prompt: str, model_params: Dict[str, Any]) -> Optional[str]:
         """Async LLM cache lookup — awaits the disk read on a miss."""
-        cache_key = {"prompt": prompt, "params": model_params}
-        key = self._tenant_key(self._generate_key(cache_key))
-
-        if key in self.llm_cache:
-            entry = self.llm_cache[key]
-            if not entry.is_expired():
-                entry.access()
-                return cast(str, entry.data)
-            del self.llm_cache[key]
-
-        stored = await self._load_from_disk_async(key, "llm")
-        if stored:
-            stored.access()
-            self.llm_cache[key] = stored
-            return cast(str, stored.data)
-
-        return None
+        key = self._tenant_key(self._generate_key({"prompt": prompt, "params": model_params}))
+        entry = self._live(self.llm_cache, key)
+        if entry is None:
+            entry = await self._load_from_disk_async(key, "llm")
+            if entry is None:
+                return None
+            entry.access()
+            self._keep(self.llm_cache, key, entry)
+        return cast(str, entry.data)
 
     @staticmethod
     def _is_valid_response(data: Any) -> bool:
@@ -1116,19 +974,14 @@ class EnterpriseCache:
         were a completed answer. Real responses populate ``semantic_cache``
         via :meth:`cache_query_response`.
         """
-        logger.info(f"Warming query-embedding cache with {len(common_queries)} common queries...")
-
-        try:
-            from .embeddings import get_embeddings_model
-
-            get_embeddings_model()
-        except Exception:
-            logger.warning("Embeddings model not available for semantic cache warming")
+        if not self.enable_semantic_cache:
+            logger.debug("No embedder: nothing to warm")
             return
+        logger.info(f"Warming query-embedding cache with {len(common_queries)} common queries...")
 
         indexed = 0
         for query in common_queries:
-            normalized = self._normalize_query(query)
+            normalized = self._question(query)
             try:
                 # Populates self.query_embeddings under the normalized-query key
                 # that the read/write paths reuse.
@@ -1162,7 +1015,7 @@ class EnterpriseCache:
                 "avg_set_ms": round(self.stats["avg_set_ms"], 3),
                 "avg_disk_io_ms": round(self.stats["avg_disk_io_ms"], 3),
             },
-            "async_support": HAS_AIOFILES,
+            "async_support": True,
         }
 
     def _read_expiry(self, path: Path) -> Optional[float]:
@@ -1223,7 +1076,7 @@ class EnterpriseCache:
             live.append((path, st.st_mtime, st.st_size))
 
         # Drop index entries whose files vanished (e.g. clear_cache elsewhere).
-        for stale in [k for k in self._disk_expiry_index if k not in seen_names]:
+        for stale in [k for k in list(self._disk_expiry_index) if k not in seen_names]:
             self._disk_expiry_index.pop(stale, None)
 
         total_bytes = sum(size for _, _, size in live)
@@ -1280,7 +1133,7 @@ class EnterpriseCache:
         """Remove the on-disk files for a cache type so a cleared entry cannot
         reappear from disk on the next read. Best-effort per file (missing_ok)."""
         try:
-            for f in self.cache_dir.glob(f"{cache_type}_*.json"):
+            for f in self.cache_dir.glob(f"{cache_type}_{self._scope_digest}*.json"):
                 self._unlink_disk_entry(f)
         except OSError as e:  # pragma: no cover - cache dir vanished
             logger.debug("clear_cache disk sweep failed for %s: %s", cache_type, e)
@@ -1303,6 +1156,7 @@ class EnterpriseCache:
             self.semantic_cache.clear()
             self.semantic_index.clear()
             self.semantic_context.clear()
+            self.semantic_facts.clear()
             # semantic entries are memory-only, but a warm/derived embedding may
             # have been persisted under the query type — the query sweep above
             # (on "all") covers it; nothing extra to unlink here.
@@ -1315,6 +1169,7 @@ def build_enterprise_cache(
     tenant_id: str,
     app_id: str,
     similarity_threshold: Optional[float] = None,
+    **options: Any,
 ) -> EnterpriseCache:
     """Build a tenant-scoped enterprise cache.
 
@@ -1322,7 +1177,8 @@ def build_enterprise_cache(
     singleton, which silently shared a single cache (keyed under
     ``default_tenant``/``default_app``) across every consumer — a
     cross-tenant leak waiting to happen.  Each consuming service must
-    now own its cache instance, constructed with its own identity.
+    now own its cache instance, constructed with its own identity. ``options`` go
+    to :class:`EnterpriseCache`.
     """
     if not tenant_id or not app_id:
         raise ValueError("tenant_id and app_id are required to build a cache")
@@ -1331,12 +1187,13 @@ def build_enterprise_cache(
             from .config import get_rag_config
 
             cfg = get_rag_config()
-            similarity_threshold = cfg.get("similarity_threshold", 0.85)
+            similarity_threshold = cfg.get("similarity_threshold", 0.95)
         except Exception as e:
             logger.debug("Failed to load RAG config for cache, using defaults: %s", e)
-            similarity_threshold = 0.85
+            similarity_threshold = 0.95
     return EnterpriseCache(
         tenant_id=tenant_id,
         app_id=app_id,
         similarity_threshold=similarity_threshold,
+        **options,
     )

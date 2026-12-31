@@ -494,16 +494,6 @@ class TestPineconeValidation:
         with pytest.raises(ValueError, match="pinecone_api_key"):
             _validate_pinecone_config(config)
 
-    def test_missing_environment(self):
-        from kumbukumbu_rag.rag_service import _validate_pinecone_config
-
-        config = VectorStoreConfig(
-            backend=VectorStoreBackend.PINECONE,
-            pinecone_api_key="key",
-        )
-        with pytest.raises(ValueError, match="pinecone_environment"):
-            _validate_pinecone_config(config)
-
     def test_missing_index_name(self):
         from kumbukumbu_rag.rag_service import _validate_pinecone_config
 
@@ -967,7 +957,7 @@ class TestDocumentProcessorAdvanced:
             dims = 4
 
             async def embed(self, texts):
-                return []  # returns empty
+                return []  # a service that answered nothing
 
         vs = VectorStoreAdapter(VectorStoreConfig(dimension=4))
         proc = DocumentProcessor(
@@ -976,7 +966,9 @@ class TestDocumentProcessorAdvanced:
             vectorstore=vs,
         )
         doc = DocumentInput(id="d1", text="Hello world.")
-        await proc.ingest([doc])  # Should return early without error
+        # Taken for "nothing to ingest", it left the document out without a word.
+        with pytest.raises(RuntimeError, match="Embedding count 0"):
+            await proc.ingest([doc])
 
 
 class TestRAGServiceNoApiKey:
@@ -1009,11 +1001,13 @@ class TestPineconeBackendInit:
             index_name="test-idx",
         )
         # Ensure pinecone is not importable (may be leaked by other tests)
-        saved = sys.modules.pop("pinecone", None)
+        saved = sys.modules.get("pinecone")
+        sys.modules["pinecone"] = None  # what makes an import fail
         try:
             with pytest.raises(ImportError, match="pinecone"):
                 PineconeBackend(config)
         finally:
+            del sys.modules["pinecone"]
             if saved is not None:
                 sys.modules["pinecone"] = saved
 
@@ -1107,206 +1101,6 @@ class TestPineconeBackendUpsertAndSearch:
         fake_index.query.side_effect = Exception("timeout")
         with pytest.raises(RuntimeError, match="Failed to search Pinecone"):
             await backend.search([0.1], 5)
-
-
-class TestWeaviateBackendInit:
-    """Test WeaviateBackend.__init__ import-error path (lines 432-463)."""
-
-    def test_import_error_when_weaviate_not_installed(self):
-        """WeaviateBackend should raise ImportError when weaviate-client is absent."""
-        import sys
-
-        from kumbukumbu_rag.rag_service import WeaviateBackend
-
-        config = VectorStoreConfig(
-            backend=VectorStoreBackend.WEAVIATE,
-            weaviate_url="http://localhost:8080",
-            class_name="TestClass",
-        )
-        # Ensure weaviate is not importable (may be leaked by other tests)
-        saved = sys.modules.pop("weaviate", None)
-        try:
-            with pytest.raises(ImportError, match="weaviate"):
-                WeaviateBackend(config)
-        finally:
-            if saved is not None:
-                sys.modules["weaviate"] = saved
-
-
-class TestWeaviateBackendUpsertAndSearch:
-    """Test WeaviateBackend upsert & search (lines 482-564)."""
-
-    def _make_backend(self):
-        import sys
-        import types
-        from unittest.mock import MagicMock
-
-        fake_weaviate = types.ModuleType("weaviate")
-        fake_client = MagicMock()
-        fake_client.is_ready.return_value = True
-        fake_weaviate.Client = MagicMock(return_value=fake_client)
-
-        fake_auth = types.ModuleType("weaviate.auth")
-        fake_auth.AuthApiKey = MagicMock()
-        fake_weaviate.auth = fake_auth
-
-        sys.modules["weaviate"] = fake_weaviate
-        sys.modules["weaviate.auth"] = fake_auth
-
-        try:
-            from kumbukumbu_rag.rag_service import WeaviateBackend
-
-            config = VectorStoreConfig(
-                backend=VectorStoreBackend.WEAVIATE,
-                weaviate_url="http://localhost:8080",
-                class_name="TestClass",
-            )
-            backend = WeaviateBackend(config)
-            return backend, fake_client
-        finally:
-            del sys.modules["weaviate"]
-            del sys.modules["weaviate.auth"]
-
-    @pytest.mark.asyncio
-    async def test_upsert_embeddings_success(self):
-        backend, fake_client = self._make_backend()
-        await backend.upsert_embeddings(
-            [1, 2],
-            [[0.1, 0.2], [0.3, 0.4]],
-            [{"text": "a", "count": 5}, {"text": "b", "nested": [1, 2]}],
-        )
-        assert fake_client.batch.__enter__.return_value.add_data_object.call_count == 2
-
-    @pytest.mark.asyncio
-    async def test_upsert_mismatched_ids(self):
-        backend, _ = self._make_backend()
-        with pytest.raises(ValueError, match="ids and vectors must have the same length"):
-            await backend.upsert_embeddings([1], [[0.1], [0.2]])
-
-    @pytest.mark.asyncio
-    async def test_upsert_mismatched_metadatas(self):
-        backend, _ = self._make_backend()
-        with pytest.raises(ValueError, match="metadatas length must match"):
-            await backend.upsert_embeddings([1, 2], [[0.1], [0.2]], [{"a": 1}])
-
-    @pytest.mark.asyncio
-    async def test_upsert_failure(self):
-        backend, fake_client = self._make_backend()
-        fake_client.batch.__enter__.return_value.add_data_object.side_effect = Exception("write error")
-        with pytest.raises(RuntimeError, match="Failed to batch-upsert"):
-            await backend.upsert_embeddings([1], [[0.1]], [{"text": "a"}])
-
-    @pytest.mark.asyncio
-    async def test_upsert_no_metadata(self):
-        backend, fake_client = self._make_backend()
-        await backend.upsert_embeddings([1], [[0.1]])
-        fake_client.batch.__enter__.return_value.add_data_object.assert_called_once()
-
-    @pytest.mark.asyncio
-    async def test_search_success(self):
-        backend, fake_client = self._make_backend()
-        # Build a mock query chain
-        from unittest.mock import MagicMock
-
-        query_chain = MagicMock()
-        fake_client.query.get.return_value = query_chain
-        query_chain.with_additional.return_value = query_chain
-        query_chain.with_near_vector.return_value = query_chain
-        query_chain.with_limit.return_value = query_chain
-        query_chain.do.return_value = {
-            "data": {
-                "Get": {
-                    "TestClass": [
-                        {"id": "1", "text": "hello", "_additional": {"distance": 0.1}},
-                        {"id": "2", "text": "world", "_additional": {"distance": 0.3}},
-                    ]
-                }
-            }
-        }
-        results = await backend.search([0.1, 0.2], 2)
-        assert len(results) == 2
-        assert results[0].score == pytest.approx(0.9)
-        assert results[0].payload == {"text": "hello"}
-
-    @pytest.mark.asyncio
-    async def test_search_failure(self):
-        backend, fake_client = self._make_backend()
-        from unittest.mock import MagicMock
-
-        query_chain = MagicMock()
-        fake_client.query.get.return_value = query_chain
-        query_chain.with_additional.return_value = query_chain
-        query_chain.with_near_vector.return_value = query_chain
-        query_chain.with_limit.return_value = query_chain
-        query_chain.do.side_effect = Exception("search error")
-        with pytest.raises(RuntimeError, match="Failed to search Weaviate"):
-            await backend.search([0.1], 5)
-
-
-class TestWeaviateBackendWithApiKey:
-    """Test WeaviateBackend initialization with API key."""
-
-    def test_init_with_api_key(self):
-        import sys
-        import types
-        from unittest.mock import MagicMock
-
-        fake_weaviate = types.ModuleType("weaviate")
-        fake_client = MagicMock()
-        fake_client.is_ready.return_value = True
-        fake_weaviate.Client = MagicMock(return_value=fake_client)
-
-        fake_auth = types.ModuleType("weaviate.auth")
-        fake_auth.AuthApiKey = MagicMock()
-        fake_weaviate.auth = fake_auth
-
-        sys.modules["weaviate"] = fake_weaviate
-        sys.modules["weaviate.auth"] = fake_auth
-
-        try:
-            from kumbukumbu_rag.rag_service import WeaviateBackend
-
-            config = VectorStoreConfig(
-                backend=VectorStoreBackend.WEAVIATE,
-                weaviate_url="http://localhost:8080",
-                weaviate_api_key="test-api-key",
-                class_name="TestClass",
-            )
-            WeaviateBackend(config)
-            fake_auth.AuthApiKey.assert_called_once_with(api_key="test-api-key")
-        finally:
-            del sys.modules["weaviate"]
-            del sys.modules["weaviate.auth"]
-
-    def test_init_connection_failure(self):
-        import sys
-        import types
-        from unittest.mock import MagicMock
-
-        fake_weaviate = types.ModuleType("weaviate")
-        fake_client = MagicMock()
-        fake_client.is_ready.return_value = False
-        fake_weaviate.Client = MagicMock(return_value=fake_client)
-
-        fake_auth = types.ModuleType("weaviate.auth")
-        fake_weaviate.auth = fake_auth
-
-        sys.modules["weaviate"] = fake_weaviate
-        sys.modules["weaviate.auth"] = fake_auth
-
-        try:
-            from kumbukumbu_rag.rag_service import WeaviateBackend
-
-            config = VectorStoreConfig(
-                backend=VectorStoreBackend.WEAVIATE,
-                weaviate_url="http://localhost:8080",
-                class_name="TestClass",
-            )
-            with pytest.raises(RuntimeError, match="Failed to connect to Weaviate"):
-                WeaviateBackend(config)
-        finally:
-            del sys.modules["weaviate"]
-            del sys.modules["weaviate.auth"]
 
 
 class TestVectorStoreAdapterPineconeWeaviateBranch:
@@ -1996,44 +1790,6 @@ class TestBackendDeletion:
             del sys.modules["pinecone"]
 
     @pytest.mark.asyncio
-    async def test_weaviate_delete_by_ids(self):
-        import sys
-        import types
-        import uuid
-        from unittest.mock import MagicMock
-
-        from kumbukumbu_rag.rag_service import WeaviateBackend
-
-        fake_weaviate = types.ModuleType("weaviate")
-        fake_client = MagicMock()
-        fake_client.is_ready.return_value = True
-        fake_weaviate.Client = MagicMock(return_value=fake_client)
-        fake_auth = types.ModuleType("weaviate.auth")
-        fake_auth.AuthApiKey = MagicMock()
-        fake_weaviate.auth = fake_auth
-        sys.modules["weaviate"] = fake_weaviate
-        sys.modules["weaviate.auth"] = fake_auth
-
-        try:
-            config = VectorStoreConfig(
-                backend=VectorStoreBackend.WEAVIATE,
-                weaviate_url="http://localhost:8080",
-                class_name="TestClass",
-            )
-            backend = WeaviateBackend(config)
-
-            await backend.delete_by_ids([42, 99])
-            assert fake_client.data_object.delete.call_count == 2
-
-            # Verify UUIDs are stable and match the upsert UUID scheme
-            expected_uuid = str(uuid.uuid5(uuid.NAMESPACE_DNS, "vector-42"))
-            first_call_kwargs = fake_client.data_object.delete.call_args_list[0]
-            assert first_call_kwargs[1]["uuid"] == expected_uuid
-        finally:
-            del sys.modules["weaviate"]
-            del sys.modules["weaviate.auth"]
-
-    @pytest.mark.asyncio
     async def test_vectorstore_adapter_delete_delegates_to_backend(self):
         """VectorStoreAdapter.delete_by_ids delegates correctly to in-memory store."""
         from kumbukumbu_rag.rag_service import VectorStoreAdapter, _FallbackVectorStore
@@ -2111,52 +1867,6 @@ class TestPersistentBackendRestartStaleCleanup:
         adapter._backend = VectorStoreBackend.PINECONE
         adapter._store = backend
         return adapter, fake_index
-
-    @staticmethod
-    def _make_weaviate_adapter():
-        import sys
-        import types
-        from unittest.mock import MagicMock
-
-        from kumbukumbu_rag.rag_service import VectorStoreAdapter, WeaviateBackend
-
-        fake_weaviate = types.ModuleType("weaviate")
-        fake_client = MagicMock()
-        fake_client.is_ready.return_value = True
-        fake_weaviate.Client = MagicMock(return_value=fake_client)
-        fake_auth = types.ModuleType("weaviate.auth")
-        fake_auth.AuthApiKey = MagicMock()
-        fake_weaviate.auth = fake_auth
-        # Save-and-restore (see _make_pinecone_adapter): don't clobber another
-        # module's ``weaviate`` mock installed at import time.
-        _prev_weaviate = sys.modules.get("weaviate")
-        _prev_weaviate_auth = sys.modules.get("weaviate.auth")
-        sys.modules["weaviate"] = fake_weaviate
-        sys.modules["weaviate.auth"] = fake_auth
-
-        try:
-            config = VectorStoreConfig(
-                backend=VectorStoreBackend.WEAVIATE,
-                weaviate_url="http://localhost:8080",
-                class_name="Chunks",
-                dimension=4,
-            )
-            backend = WeaviateBackend(config)
-        finally:
-            if _prev_weaviate is not None:
-                sys.modules["weaviate"] = _prev_weaviate
-            else:
-                sys.modules.pop("weaviate", None)
-            if _prev_weaviate_auth is not None:
-                sys.modules["weaviate.auth"] = _prev_weaviate_auth
-            else:
-                sys.modules.pop("weaviate.auth", None)
-
-        adapter = VectorStoreAdapter.__new__(VectorStoreAdapter)
-        adapter.config = config
-        adapter._backend = VectorStoreBackend.WEAVIATE
-        adapter._store = backend
-        return adapter, fake_client
 
     @staticmethod
     def _make_qdrant_adapter():
@@ -2262,63 +1972,6 @@ class TestPersistentBackendRestartStaleCleanup:
         assert "$ne" in flt["document_version"]  # excludes the new version
 
     # -- Weaviate ----------------------------------------------------------
-
-    def test_weaviate_find_ids_by_document(self):
-        adapter, fake_client = self._make_weaviate_adapter()
-
-        # Mock the chained Weaviate query builder
-        query_result = {"data": {"Get": {"Chunks": [{"id": "10"}, {"id": "20"}]}}}
-        mock_builder = fake_client.query.get.return_value
-        mock_builder.with_where.return_value = mock_builder
-        mock_builder.with_limit.return_value = mock_builder
-        mock_builder.do.return_value = query_result
-
-        ids = adapter.find_ids_by_document("doc-xyz")
-        assert ids == [10, 20]
-
-    def test_weaviate_find_ids_returns_empty_on_error(self):
-        adapter, fake_client = self._make_weaviate_adapter()
-        fake_client.query.get.side_effect = RuntimeError("down")
-        assert adapter.find_ids_by_document("doc-x") == []
-
-    @pytest.mark.asyncio
-    async def test_weaviate_restart_reingest(self):
-        """Simulate restart: fresh DocumentProcessor, Weaviate reports
-        existing chunks → they are deleted before new upsert."""
-
-        from kumbukumbu_rag.rag_service import DocumentProcessor
-
-        adapter, fake_client = self._make_weaviate_adapter()
-
-        # Weaviate says doc-1 has one old chunk
-        query_result = {"data": {"Get": {"Chunks": [{"id": "300"}]}}}
-        mock_builder = fake_client.query.get.return_value
-        mock_builder.with_where.return_value = mock_builder
-        mock_builder.with_limit.return_value = mock_builder
-        mock_builder.do.return_value = query_result
-
-        class _Embed:
-            dims = 4
-
-            async def embed(self, texts):
-                return [[0.1] * 4 for _ in texts]
-
-        proc = DocumentProcessor(
-            chunking=ChunkingSettings(strategy="fixed", max_chunk_size=200, min_chunk_size=10, overlap=5),
-            embedding_backend=_Embed(),
-            vectorstore=adapter,
-        )
-
-        await proc.ingest([DocumentInput(id="doc-1", text="New.")])
-
-        # Versioned staging: stale cleanup uses the backend-native,
-        # tenant+version-scoped delete — a single server-side batch delete with a
-        # ``document_version != keep_version`` where-clause — NOT a per-id delete.
-        # This is restart-safe and cannot touch another tenant's chunks.
-        fake_client.batch.delete_objects.assert_called_once()
-        where = fake_client.batch.delete_objects.call_args.kwargs["where"]
-        # The where-clause excludes the just-staged version.
-        assert "document_version" in str(where)
 
     # -- Qdrant ------------------------------------------------------------
 
@@ -2491,7 +2144,10 @@ class TestIngestVersionedStaging:
 
         # The previous version is untouched and still queryable.
         assert vs.texts_for("d1") == before
-        assert not any(c[0] == "delete_by_ids" for c in vs.calls[-3:])
+        # Only what was tried of the new version is cleaned up.
+        tried, removed = vs.calls[-2:]
+        assert (tried[0], removed[0]) == ("upsert", "delete_by_ids")
+        assert removed[2] == tried[2]
 
     @pytest.mark.asyncio
     async def test_partial_multidoc_failure_keeps_prior_version_of_failed_doc(self):

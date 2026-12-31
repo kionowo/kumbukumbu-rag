@@ -70,7 +70,10 @@ pub fn build_chunker(config: &ChunkingConfig) -> Result<Box<dyn super::Chunker>>
             config.min_chunk_size,
             config.max_chunk_size,
         )?),
-        ChunkingStrategy::Paragraph => Box::new(super::ParagraphChunker::new()),
+        ChunkingStrategy::Paragraph => Box::new(super::ParagraphChunker::with_limits(
+            config.min_chunk_size,
+            config.max_chunk_size,
+        )?),
         ChunkingStrategy::Semantic => Box::new(super::SemanticChunker::new(
             config.min_chunk_size,
             config.max_chunk_size,
@@ -84,29 +87,6 @@ pub fn build_chunker(config: &ChunkingConfig) -> Result<Box<dyn super::Chunker>>
     };
 
     Ok(chunker)
-}
-
-/// Find nearest word boundary before a given position
-/// (Used for future semantic chunking enhancements)
-#[allow(dead_code)]
-pub fn find_word_boundary(text: &str, mut pos: usize) -> usize {
-    if pos >= text.len() {
-        return text.len();
-    }
-
-    // Ensure we're at a char boundary
-    while pos > 0 && !text.is_char_boundary(pos) {
-        pos -= 1;
-    }
-
-    // Search backwards for whitespace
-    for (i, c) in text[..pos].char_indices().rev() {
-        if c.is_whitespace() {
-            return i + c.len_utf8();
-        }
-    }
-
-    0
 }
 
 #[cfg(test)]
@@ -143,12 +123,5 @@ mod tests {
     #[test]
     fn test_validate_config_overlap_too_large() {
         assert!(validate_config(100, 500, 100).is_err());
-    }
-
-    #[test]
-    fn test_find_word_boundary() {
-        let text = "hello world";
-        let pos = find_word_boundary(text, 6); // After "world"
-        assert_eq!(pos, 6); // Should be at "world"
     }
 }

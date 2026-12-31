@@ -2,7 +2,15 @@
 
 from unittest.mock import patch
 
-from kumbukumbu_rag.rag.path_config import init_all_domains, init_domain_folders
+import pytest
+
+from kumbukumbu_rag.rag.path_config import (
+    get_new_documents_path,
+    get_rag_data_path,
+    get_vectorstore_path,
+    init_all_domains,
+    init_domain_folders,
+)
 
 
 class TestInitDomainFolders:
@@ -62,3 +70,33 @@ class TestInitAllDomains:
             init_all_domains(["test"], force=False)
             init_all_domains(["test"], force=True)
             assert (tmp_path / "vectorstore_test").exists()
+
+
+class TestDomainNames:
+    @pytest.mark.parametrize("domain", ["..", ".", "", "  ", "../other", "a/b", "a\\b", "/", "C:", "{outside}"])
+    def test_a_domain_is_a_folder_name_and_nothing_else(self, domain, tmp_path, monkeypatch):
+        """``force`` deletes the folders of a domain: ``..`` was the data directory
+        itself, and an absolute path any directory at all."""
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        (outside / "precious").write_text("x", encoding="utf-8")
+        data = tmp_path / "rag"
+        monkeypatch.setenv("RAG_DATA_PATH", str(data))
+        init_domain_folders("legal")
+        domain = domain.format(outside=outside)
+        for call in (get_vectorstore_path, get_new_documents_path, lambda d: init_domain_folders(d, force=True)):
+            with pytest.raises(ValueError, match="domain"):
+                call(domain)
+        assert (outside / "precious").exists()
+        assert (data / "new_documents" / "legal" / "README.md").exists()
+
+    def test_documents_are_looked_for_where_they_are_put(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("RAG_DATA_PATH", str(tmp_path))
+        init_domain_folders("Legal")
+        for path in (get_new_documents_path("Legal"), get_vectorstore_path("Legal")):
+            assert (tmp_path / path).is_dir()
+
+    def test_no_warning_when_the_path_is_set(self, tmp_path, monkeypatch, caplog):
+        monkeypatch.setenv("RAG_DATA_PATH", str(tmp_path))
+        assert get_rag_data_path() == str(tmp_path)
+        assert not caplog.records
