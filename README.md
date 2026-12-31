@@ -589,8 +589,13 @@ Criterion benchmarks cover chunking throughput, embedding latency, vector search
 
 ## SDK clients
 
-Python, Rust and TypeScript clients for the REST server are in preparation and
-not published yet.
+Clients for the REST server:
+
+| Language | Install | |
+|---|---|---|
+| Python | `pip install kumbukumbu-rag-sdk-py` | [kumbukumbu-rag-sdk-py](https://github.com/kionowo/kumbukumbu-rag-sdk-py) |
+| Rust | `cargo add kumbukumbu-rag-sdk-rust` | [kumbukumbu-rag-sdk-rust](https://github.com/kionowo/kumbukumbu-rag-sdk-rust) |
+| TypeScript | `npm install @kionowo/kumbukumbu-rag-sdk-ts` | [kumbukumbu-rag-sdk-ts](https://github.com/kionowo/kumbukumbu-rag-sdk-ts) |
 
 ---
 
