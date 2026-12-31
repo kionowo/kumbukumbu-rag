@@ -1,4 +1,4 @@
-"""C12: batched graph-neighbor retrieval.
+"""Batched graph-neighbor retrieval.
 
 graph_enhanced_query must resolve all result-node neighborhoods with the
 fewest round-trips (one batched call on a batching backend; bounded-

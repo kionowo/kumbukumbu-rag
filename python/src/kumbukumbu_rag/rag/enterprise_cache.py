@@ -152,7 +152,7 @@ class EnterpriseCache:
         disk_cleanup_interval_s: Optional[float] = None,
         disk_tmp_max_age_s: Optional[float] = None,
     ):
-        # Enforce mandatory tenant context (ASMIS pattern)
+        # Enforce mandatory tenant context
         if not tenant_id or not app_id:
             raise ValueError("Tenant ID and App ID are required for isolation")
         self.tenant_id = tenant_id

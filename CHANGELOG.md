@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+- Server: `KUMBUKUMBU_RAG_SEARCH_TEXT_CHARS` sets how many characters of its
+  passage a search result carries. `0` returns the whole passage; the default
+  stays 100.
+- Server: without `KUMBUKUMBU_RAG_EMBEDDING_MODEL_PATH`, only `./models/embedding`
+  is tried. A directory beside the checkout no longer is.
+
 ## 0.1.0
 
 First public release.

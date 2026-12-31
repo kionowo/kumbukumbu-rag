@@ -2,7 +2,7 @@
 //!
 //! The embedding implementation lives in the shared `kumbukumbu-embeddings`
 //! crate (one home for the trait, the OpenAI client, the ONNX/BERT pipeline and
-//! the cache, shared with kumbukumbu-asmis). This module re-exports it, so these names
+//! the cache). This module re-exports it, so these names
 //! must stay stable — downstream code imports the layer from here.
 
 pub use kumbukumbu_embeddings::{
@@ -23,9 +23,8 @@ pub use kumbukumbu_embeddings::{Prefixes, Protocol, Provider, Purpose};
 /// The configured choice of backend, read once by the shared crate.
 pub use kumbukumbu_embeddings::{Backend, RetryConfig, Selection};
 
-// Deciding whether a stored collection still matches the running model. Shared
-// with kumbukumbu-asmis, which keeps its record in Postgres where this keeps one in a
-// collection manifest — the decision is the same, the storage is not.
+// Deciding whether a stored collection still matches the running model.
+// The record is kept in a collection manifest.
 pub use kumbukumbu_embeddings::{space, SpaceMismatch, SpaceVerdict};
 
 /// The embedding layer carries its OWN error type, distinct from

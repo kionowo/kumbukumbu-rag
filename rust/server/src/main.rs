@@ -112,9 +112,7 @@ fn default_overlap() -> usize {
 /// For the other four a misspelling was reported as the refusal it failed to
 /// unlock, never as the typo that caused it.
 ///
-/// Startup only. The shared crate's `space::rebaseline_requested` stays lenient
-/// and must: kumbukumbu-asmis calls it per space while serving, and a panic belongs
-/// nowhere near a request.
+/// Startup only: a panic belongs nowhere near a request.
 fn env_switch(name: &str) -> bool {
     let raw = match std::env::var(name) {
         Ok(v) => v,
@@ -946,7 +944,7 @@ impl VectorStore {
 
         // ── Pass 2: classify chunk points. ──
         // Track whether any durable migration write is needed so hydration is
-        // NOT marked complete until it succeeds (Comment 3).
+        // NOT marked complete until it succeeds.
         let mut migration_ok = true;
         let mut orphans: Vec<u64> = Vec::new();
         // Manifested chunks whose durable markers are stale (`_kind` missing or
@@ -975,7 +973,7 @@ impl VectorStore {
             legacy.entry(c.doc_key.clone()).or_default().push(idx);
         }
 
-        // ── One-time legacy migration (Comment 3): for every manifest-less doc,
+        // ── One-time legacy migration: for every manifest-less doc,
         // recover its FULL text ONLY from an authoritative source, synthesize a
         // docmeta manifest, and durably back-tag `_kind=chunk` + `_published=true`.
         //
@@ -1273,7 +1271,7 @@ struct AppState {
     /// replicas. Cross-replica serialization (a shared/CAS lock, a durable
     /// deletion epoch that rejects writers begun before it) is intentionally
     /// OUT OF SCOPE for this engine and is the responsibility of the fronting
-    /// SaaS gateway (kk-saas). Deployment is therefore ASSUMED single-replica
+    /// SaaS gateway. Deployment is therefore ASSUMED single-replica
     /// per Qdrant target until/unless a distributed coordination mechanism is
     /// introduced; running multiple replicas against one Qdrant target without
     /// external coordination can still race publish vs delete across processes.
@@ -1455,7 +1453,7 @@ fn bow_embed(text: &str) -> Vec<f32> {
 async fn require_api_key(State(state): State<AppState>, request: Request, next: Next) -> Response {
     let expected = &state.api_key;
 
-    // Trusted-caller model (parity with kumbukumbu-asmis): a single shared key
+    // Trusted-caller model: a single shared key
     // authenticates the CALLER; the tenant/app come from the X-Tenant-Id /
     // X-App-Id headers, trusted. Multi-tenant access enforcement (who may act
     // as which tenant) is the SaaS gateway's job — the engine only provides
@@ -1586,8 +1584,7 @@ fn legacy_embedding_var(var: &str) -> Option<&'static str> {
 }
 
 /// What to embed with: `None` for bag-of-words (asked BY NAME), else the
-/// shared crate's [`Selection`] under `KUMBUKUMBU_RAG_EMBEDDING_*` — the same
-/// reading kumbukumbu-asmis does under its own prefix, so both engines accept local
+/// shared crate's [`Selection`] under `KUMBUKUMBU_RAG_EMBEDDING_*` — local
 /// (default), openai, google, mistral, voyage and the self-hosted servers.
 fn embedding_selection(
     lookup: &dyn Fn(&str) -> Option<String>,
@@ -1605,10 +1602,7 @@ fn embedding_selection(
         && read(&format!("{EMBEDDING_PREFIX}_MODEL_PATH")).is_none()
     {
         // Try common locations
-        let candidates = [
-            std::path::PathBuf::from("./models/embedding"),
-            std::path::PathBuf::from("../kumbukumbu-asmis/models/embedding"),
-        ];
+        let candidates = [std::path::PathBuf::from("./models/embedding")];
         if let Some(found) = candidates
             .iter()
             .find(|p| p.join("model.onnx").exists() && p.join("tokenizer.json").exists())
@@ -1673,7 +1667,7 @@ fn create_embedder() -> Arc<dyn EmbeddingProvider> {
 
 /// Build the application router with all routes, middleware, and shared state.
 /// Startup guardrail against direct exposure of the raw engine (trusted-caller
-/// model, parity with kumbukumbu-asmis). The engine authenticates the CALLER with a
+/// model). The engine authenticates the CALLER with a
 /// shared key and trusts the X-Tenant-Id/X-App-Id headers; enforcing WHO may
 /// act as which tenant is the SaaS gateway's job. Correct behind the gateway
 /// (or single-tenant), but a raw engine exposed directly as a shared
@@ -1799,9 +1793,8 @@ fn collection_manifest_point(key: &str, col: &Collection) -> kumbukumbu_rag_core
 /// — see the hydration check in `make_vector_store`. An operator who meant it
 /// sets `KUMBUKUMBU_RAG_EMBEDDING_REBASELINE`.
 ///
-/// The decision itself is `space::decide` in `kumbukumbu-embeddings`, shared
-/// with kumbukumbu-asmis, which keeps its own record in Postgres. Only the storage
-/// differs.
+/// The decision itself is `space::decide` in `kumbukumbu-embeddings`; this keeps
+/// the record.
 ///
 /// `rebaseline` is passed in rather than read here: Rust's test threads share
 /// one process environment, so a guard that read the variable itself could only
@@ -2508,7 +2501,7 @@ async fn ingest_handler(
 
     // ── Phase 4b: PUBLISH under the per-doc lock. The old generation is
     // TOMBSTONED BEFORE the new one is published so search can NEVER observe the
-    // old AND new generations as published simultaneously (Comment 1). This
+    // old AND new generations as published simultaneously. This
     // opens a brief, bounded window where the document is absent from search
     // (old tombstoned, new not yet published) — an accepted short availability
     // gap in exchange for never exposing a mixed old+new view. All three steps
@@ -2581,7 +2574,7 @@ async fn ingest_handler(
             tracing::error!(error = %e, "ingest: manifest publish failed; restoring prior version");
             // Best-effort rollback: drop the new chunks FIRST, THEN un-tombstone
             // the prior version, so even this error path never briefly exposes old
-            // AND new as published simultaneously (Comment 1). If it fails too,
+            // AND new as published simultaneously. If it fails too,
             // hydrate() reconciles on restart (the manifest still points to old).
             let _ = sem_delete(&state, &backend, disposable_on_failure.clone()).await;
             let _ = sem_set_payload(
@@ -2691,11 +2684,16 @@ async fn ingest_batch_handler(
 // Search Handlers
 // ============================================================================
 
-/// Max characters of chunk text returned in a search result (pre-existing cap).
-const SEARCH_RESULT_TEXT_CHARS: usize = 100;
+/// How many characters of its passage a search result carries. 0 is all of them.
+fn search_text_chars() -> usize {
+    match env_usize("KUMBUKUMBU_RAG_SEARCH_TEXT_CHARS", 100) {
+        0 => usize::MAX,
+        chars => chars,
+    }
+}
 
 /// Filtered search candidate carrying the FULL chunk text. Reranking scores
-/// the whole chunk; the response text stays truncated as before.
+/// the whole chunk; the response carries its first `search_text_chars`.
 struct SearchCandidate {
     doc_id: String,
     score: f32,
@@ -2708,7 +2706,7 @@ impl SearchCandidate {
         SearchResult {
             id: self.doc_id,
             score: self.score,
-            text: truncate_text(&self.text, SEARCH_RESULT_TEXT_CHARS),
+            text: truncate_text(&self.text, search_text_chars()),
             metadata: self.metadata,
         }
     }
@@ -2877,7 +2875,7 @@ async fn search_handler(
         }
     };
 
-    // Scope filter applied SERVER-SIDE (Comment 2): tenant/app/workspace/domain
+    // Scope filter applied SERVER-SIDE: tenant/app/workspace/domain
     // are enforced BEFORE top-k, so other tenants can't crowd out valid results.
     let filter = kumbukumbu_rag_core::ScopeFilter {
         tenant_id: Some(scope.tenant_id.clone()),
@@ -3018,7 +3016,7 @@ async fn search_collection_handler(
         }
     };
 
-    // Server-side scope filter INCLUDING the collection (Comment 2).
+    // Server-side scope filter INCLUDING the collection.
     let filter = kumbukumbu_rag_core::ScopeFilter {
         tenant_id: Some(scope.tenant_id.clone()),
         app_id: Some(scope.app_id.clone()),
@@ -3355,7 +3353,7 @@ async fn upsert_document_handler(
             .into_response();
     }
     // PUBLISH (old tombstoned BEFORE new published so search never sees both
-    // generations at once — Comment 1; brief absent-from-search gap accepted):
+    // generations at once; brief absent-from-search gap accepted):
     // (a) tombstone superseded, (b) mark new chunk published, (c) manifest.
     // (a) tombstone superseded old chunks FIRST. On failure the prior version is
     // still published (unchanged) → intact; drop the staged new chunk.
@@ -3411,7 +3409,7 @@ async fn upsert_document_handler(
         tracing::error!(error = %e, doc_id = %input.id,
             "upsert_document: manifest publish failed; restoring prior version");
         // Drop the new chunk FIRST, THEN un-tombstone the prior version, so this
-        // error path never briefly exposes old AND new as published (Comment 1).
+        // error path never briefly exposes old AND new as published.
         let _ = sem_delete(&state, &backend, disposable.clone()).await;
         let _ = sem_set_payload(
             &state,
@@ -3482,7 +3480,7 @@ async fn delete_document_handler(
 ) -> Response {
     let key = scoped_key(&scope, &id);
 
-    // Coordinate with ingestion (Comment 2): take the SAME per-doc publish lock
+    // Coordinate with ingestion: take the SAME per-doc publish lock
     // ingest/upsert take, and HOLD it through backend deletion AND the metadata
     // commit. A concurrent ingest of this doc runs entirely under the same lock
     // (stage → publish → GC), so it can neither interleave with nor survive this
@@ -3759,7 +3757,7 @@ async fn delete_collection_handler(
         (store.backend.clone(), doc_keys)
     };
 
-    // Coordinate with ingestion (Comment 2): hold the per-doc publish locks for
+    // Coordinate with ingestion: hold the per-doc publish locks for
     // every affected document across the backend purge AND the metadata commit,
     // so an in-flight ingest of one of these docs cannot interleave and leave
     // searchable content behind a successful delete response. Acquired in a
@@ -3851,7 +3849,7 @@ async fn reset_scope(state: &AppState, tenant: &str, app: Option<&str>) -> Respo
         (store.backend.clone(), keys)
     };
 
-    // Coordinate with ingestion (Comment 2): hold the per-doc publish locks for
+    // Coordinate with ingestion: hold the per-doc publish locks for
     // every affected document across the backend purge AND the metadata commit,
     // so an in-flight ingest of one of these docs cannot interleave and leave
     // searchable content behind a successful reset response. Sorted/deduplicated
@@ -4291,7 +4289,7 @@ mod tests {
     }
 
     // ====================================================================
-    // Comment 2: Authentication contract tests
+    // Authentication contract tests
     // ====================================================================
 
     #[tokio::test]
@@ -4415,7 +4413,7 @@ mod tests {
     }
 
     // ====================================================================
-    // Comment 3: Tenant/app isolation tests
+    // Tenant/app isolation tests
     // ====================================================================
 
     #[tokio::test]
@@ -4838,7 +4836,7 @@ mod tests {
     }
 
     // ====================================================================
-    // Comment 1: Vector cleanup on delete, upsert, and reset
+    // Vector cleanup on delete, upsert, and reset
     // ====================================================================
 
     #[tokio::test]
@@ -5022,7 +5020,7 @@ mod tests {
     }
 
     // ====================================================================
-    // Comment 2: Collection creation conflict detection
+    // Collection creation conflict detection
     // ====================================================================
 
     #[tokio::test]
@@ -5527,7 +5525,7 @@ mod tests {
     }
 
     // ====================================================================
-    // Comment 3: ingestion must NOT hold the metadata lock across remote
+    // Ingestion must NOT hold the metadata lock across remote
     // vector I/O — unrelated requests progress while the backend is delayed.
     // ====================================================================
 
@@ -5639,7 +5637,7 @@ mod tests {
     }
 
     // ====================================================================
-    // Comment 13: readiness reflects backend health (503 when down); liveness
+    // Readiness reflects backend health (503 when down); liveness
     // stays independent.
     // ====================================================================
 
@@ -5751,7 +5749,47 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::OK);
     }
 
-    // ── C8: ingest request-level limits reject before expensive work ──
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_search_result_carries_as_much_text_as_configured() {
+        std::env::remove_var("KUMBUKUMBU_RAG_API_KEY");
+        std::env::set_var("KUMBUKUMBU_RAG_ALLOW_INSECURE", "true");
+        let app = test_app();
+        let passage = "é word ".repeat(30);
+        let ingest = serde_json::json!({
+            "documents": [{"id": "long", "text": passage, "collection": "c"}]
+        });
+        let req = json_request_with_tenant("POST", "/ingest", ingest, "t", "a");
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::CREATED);
+
+        let mut texts = Vec::new();
+        for setting in [None, Some("7"), Some("0")] {
+            match setting {
+                Some(chars) => std::env::set_var("KUMBUKUMBU_RAG_SEARCH_TEXT_CHARS", chars),
+                None => std::env::remove_var("KUMBUKUMBU_RAG_SEARCH_TEXT_CHARS"),
+            }
+            for route in ["/search", "/search/c"] {
+                let query = serde_json::json!({"query": "word", "k": 1});
+                let req = json_request_with_tenant("POST", route, query, "t", "a");
+                let resp = app.clone().oneshot(req).await.unwrap();
+                let body = body_json(resp.into_body()).await;
+                texts.push(body["results"][0]["text"].as_str().unwrap().to_string());
+            }
+        }
+        std::env::remove_var("KUMBUKUMBU_RAG_SEARCH_TEXT_CHARS");
+        std::env::remove_var("KUMBUKUMBU_RAG_ALLOW_INSECURE");
+
+        assert_eq!(texts[0].chars().count(), 100 + "...".len());
+        assert_eq!(texts[2], "é word ...");
+        assert_eq!(texts[4].trim(), passage.trim());
+        assert_eq!(
+            (&texts[1], &texts[3], &texts[5]),
+            (&texts[0], &texts[2], &texts[4])
+        );
+    }
+
+    // ── Ingest request-level limits reject before expensive work ──
     fn _doc(id: &str, text: &str) -> DocumentInput {
         DocumentInput {
             id: id.into(),
@@ -6583,12 +6621,12 @@ mod tests {
     }
 
     // ====================================================================
-    // C1: same doc id + collection in TWO workspaces stay independent across
+    // Same doc id + collection in TWO workspaces stay independent across
     // search / get / list / re-ingest / delete / restart.
     // ====================================================================
     #[tokio::test]
     #[serial_test::serial]
-    async fn c1_workspace_isolation_no_cross_overwrite_and_restart() {
+    async fn workspace_isolation_no_cross_overwrite_and_restart() {
         std::env::remove_var("KUMBUKUMBU_RAG_API_KEY");
         std::env::set_var("KUMBUKUMBU_RAG_ALLOW_INSECURE", "true");
 
@@ -6715,13 +6753,13 @@ mod tests {
     }
 
     // ====================================================================
-    // C2: fault-injected upsert failure BEFORE publish leaves the
+    // Fault-injected upsert failure BEFORE publish leaves the
     // previously-published version intact (no data loss); idempotent retry;
     // concurrent same-doc ingests converge.
     // ====================================================================
     #[tokio::test]
     #[serial_test::serial]
-    async fn c2_upsert_failure_before_publish_preserves_prior_version() {
+    async fn upsert_failure_before_publish_preserves_prior_version() {
         std::env::remove_var("KUMBUKUMBU_RAG_API_KEY");
         let fb = Arc::new(FlakyBackend::new());
         let app = build_router(state_from_store(vs_with_backend_arc(fb.clone())));
@@ -6868,7 +6906,7 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
-    async fn c2_idempotent_reingest_and_concurrent_converge() {
+    async fn idempotent_reingest_and_concurrent_converge() {
         std::env::remove_var("KUMBUKUMBU_RAG_API_KEY");
         std::env::set_var("KUMBUKUMBU_RAG_ALLOW_INSECURE", "true");
         let fb = Arc::new(FlakyBackend::new());
@@ -6952,12 +6990,12 @@ mod tests {
     }
 
     // ====================================================================
-    // C3: on backend delete failure the handler fails CLOSED (503) and the doc
+    // On backend delete failure the handler fails CLOSED (503) and the doc
     // stays consistently present/searchable; after a successful delete it's gone.
     // ====================================================================
     #[tokio::test]
     #[serial_test::serial]
-    async fn c3_delete_fails_closed_then_succeeds() {
+    async fn delete_fails_closed_then_succeeds() {
         std::env::remove_var("KUMBUKUMBU_RAG_API_KEY");
         std::env::set_var("KUMBUKUMBU_RAG_ALLOW_INSECURE", "true");
         let fb = Arc::new(FlakyBackend::new());
@@ -7065,7 +7103,7 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
-    async fn c3_collection_delete_fails_closed() {
+    async fn collection_delete_fails_closed() {
         std::env::remove_var("KUMBUKUMBU_RAG_API_KEY");
         std::env::set_var("KUMBUKUMBU_RAG_ALLOW_INSECURE", "true");
         let fb = Arc::new(FlakyBackend::new());
@@ -7109,11 +7147,11 @@ mod tests {
     }
 
     // ====================================================================
-    // C4: server-level restart reconstruction + HYDRATE_MAX gate.
+    // Server-level restart reconstruction + HYDRATE_MAX gate.
     // ====================================================================
     #[tokio::test]
     #[serial_test::serial]
-    async fn c4_restart_reconstructs_docs_collections_cleanup_delete_reset() {
+    async fn restart_reconstructs_docs_collections_cleanup_delete_reset() {
         std::env::remove_var("KUMBUKUMBU_RAG_API_KEY");
         std::env::set_var("KUMBUKUMBU_RAG_ALLOW_INSECURE", "true");
         let backend: Backend =
@@ -7233,7 +7271,7 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
-    async fn c4_incomplete_hydration_gates_readiness_503() {
+    async fn incomplete_hydration_gates_readiness_503() {
         // A truncated scroll ⇒ hydrate reports incomplete ⇒ readiness 503 even
         // though the (fake) backend health is fine; liveness stays independent.
         let mut store = vs_with_backend_arc(Arc::new(TruncatingBackend));
@@ -7275,11 +7313,11 @@ mod tests {
     }
 
     // ====================================================================
-    // C5: searches keep returning while a write waits on a SLOW backend.
+    // Searches keep returning while a write waits on a SLOW backend.
     // ====================================================================
     #[tokio::test]
     #[serial_test::serial]
-    async fn c5_search_not_blocked_by_slow_write() {
+    async fn search_not_blocked_by_slow_write() {
         std::env::remove_var("KUMBUKUMBU_RAG_API_KEY");
         let delay = std::time::Duration::from_millis(500);
         let app = build_router(state_from_store(vs_with_backend_arc(Arc::new(
@@ -7340,7 +7378,7 @@ mod tests {
     #[tokio::test]
     #[ignore]
     #[serial_test::serial]
-    async fn c4_live_qdrant_server_restart_roundtrip() {
+    async fn live_qdrant_server_restart_roundtrip() {
         std::env::remove_var("KUMBUKUMBU_RAG_API_KEY");
         std::env::set_var("KUMBUKUMBU_RAG_ALLOW_INSECURE", "true");
         let Some(backend) = qdrant_backend_or_skip("kumbukumbu_server_restart_test").await else {
@@ -7461,7 +7499,7 @@ mod tests {
     #[tokio::test]
     #[ignore]
     #[serial_test::serial]
-    async fn c3_live_qdrant_legacy_migration_and_restart() {
+    async fn live_qdrant_legacy_migration_and_restart() {
         std::env::remove_var("KUMBUKUMBU_RAG_API_KEY");
         std::env::set_var("KUMBUKUMBU_RAG_ALLOW_INSECURE", "true");
         let coll = "kumbukumbu_legacy_migration_test";
@@ -7591,7 +7629,7 @@ mod tests {
     // ====================================================================
     #[tokio::test]
     #[serial_test::serial]
-    async fn c2_failed_gc_leaves_superseded_excluded_then_restart_redrives() {
+    async fn failed_gc_leaves_superseded_excluded_then_restart_redrives() {
         std::env::remove_var("KUMBUKUMBU_RAG_API_KEY");
         std::env::set_var("KUMBUKUMBU_RAG_ALLOW_INSECURE", "true");
         let fb = Arc::new(FlakyBackend::new());
@@ -7725,7 +7763,7 @@ mod tests {
     // it. Drives the backend directly to interleave staging vs publication.
     #[tokio::test]
     #[serial_test::serial]
-    async fn c2_staged_chunk_invisible_until_marker_flipped() {
+    async fn staged_chunk_invisible_until_marker_flipped() {
         std::env::remove_var("KUMBUKUMBU_RAG_API_KEY");
         std::env::set_var("KUMBUKUMBU_RAG_ALLOW_INSECURE", "true");
         let backend: Backend =
@@ -7799,7 +7837,7 @@ mod tests {
     }
 
     // ====================================================================
-    // C3: upgrade from a PRE-MANIFEST collection (legacy points with no `_kind`
+    // Upgrade from a PRE-MANIFEST collection (legacy points with no `_kind`
     // and no manifest). hydrate() must migrate: order chunks, reconstruct full
     // text, synthesize a manifest, back-tag `_kind`/`_published`. Then search /
     // get / list / re-ingest / delete all behave.
@@ -7858,7 +7896,7 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
-    async fn c3_legacy_migration_reconstructs_and_publishes() {
+    async fn legacy_migration_reconstructs_and_publishes() {
         std::env::remove_var("KUMBUKUMBU_RAG_API_KEY");
         std::env::set_var("KUMBUKUMBU_RAG_ALLOW_INSECURE", "true");
         let backend: Backend =
@@ -7987,7 +8025,7 @@ mod tests {
     // left migration-required (readiness 503), never published.
     #[tokio::test]
     #[serial_test::serial]
-    async fn c3_legacy_overlapping_without_metadata_is_migration_required() {
+    async fn legacy_overlapping_without_metadata_is_migration_required() {
         std::env::remove_var("KUMBUKUMBU_RAG_API_KEY");
         std::env::set_var("KUMBUKUMBU_RAG_ALLOW_INSECURE", "true");
         let backend: Backend =
@@ -8043,7 +8081,7 @@ mod tests {
     // safely ordered ⇒ migration-required.
     #[tokio::test]
     #[serial_test::serial]
-    async fn c3_legacy_missing_chunk_index_is_migration_required() {
+    async fn legacy_missing_chunk_index_is_migration_required() {
         let backend: Backend =
             Arc::new(kumbukumbu_rag_core::InMemoryVectorStore::new(BOW_DIMENSION));
         let full = "alpha beta gamma delta epsilon zeta eta theta iota";
@@ -8072,7 +8110,7 @@ mod tests {
     // reconstruction ⇒ refuse to publish (migration-required).
     #[tokio::test]
     #[serial_test::serial]
-    async fn c3_legacy_checksum_mismatch_is_migration_required() {
+    async fn legacy_checksum_mismatch_is_migration_required() {
         let backend: Backend =
             Arc::new(kumbukumbu_rag_core::InMemoryVectorStore::new(BOW_DIMENSION));
         let full = "alpha beta gamma delta epsilon zeta eta theta iota kappa";
@@ -8100,7 +8138,7 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
-    async fn c3_legacy_unreconstructable_text_is_migration_required_503() {
+    async fn legacy_unreconstructable_text_is_migration_required_503() {
         // A legacy chunk WITHOUT `_text` cannot be reconstructed → hydration must
         // stay INCOMPLETE (migration-required) and readiness must report 503,
         // never silently publish a truncated document.
@@ -8133,7 +8171,7 @@ mod tests {
     }
 
     // ====================================================================
-    // Comment 4: manifest `_chunk_ids` survive as decimal STRINGS through
+    // Manifest `_chunk_ids` survive as decimal STRINGS through
     // build_doc_manifest → parse_point_id at i64::MAX, i64::MAX+1 (=2^63) and
     // u64::MAX — no f64 truncation. (build_doc_manifest already stores strings
     // and parse_point_id already parses them; these tests LOCK that contract.)
@@ -8155,7 +8193,7 @@ mod tests {
     }
 
     #[test]
-    fn c4_chunk_ids_roundtrip_decimal_string_boundaries() {
+    fn chunk_ids_roundtrip_decimal_string_boundaries() {
         let ids: Vec<u64> = vec![
             i64::MAX as u64,       // 2^63 - 1
             (i64::MAX as u64) + 1, // 2^63
@@ -8180,14 +8218,14 @@ mod tests {
         assert_eq!(parsed, ids, "every boundary id must round-trip exactly");
     }
 
-    // ── Comment 4 (live): a manifest whose `_chunk_ids` include u64::MAX is
+    // ── Live: a manifest whose `_chunk_ids` include u64::MAX is
     // upserted into a REAL Qdrant, then hydrated after a simulated restart; the
     // ids must survive exactly (the f64 corruption only a real backend surfaces).
     // Gated on KUMBUKUMBU_RAG_QDRANT_URL. ──
     #[tokio::test]
     #[ignore]
     #[serial_test::serial]
-    async fn c4_live_qdrant_chunk_ids_survive_restart_u64_max() {
+    async fn live_qdrant_chunk_ids_survive_restart_u64_max() {
         let coll = "kumbukumbu_chunkid_boundary_test";
         let Some(backend) = qdrant_backend_or_skip(coll).await else {
             return;
@@ -8215,7 +8253,7 @@ mod tests {
     }
 
     // ====================================================================
-    // Comment 2: a delete/reset must SERIALIZE with a concurrent ingest of an
+    // A delete/reset must SERIALIZE with a concurrent ingest of an
     // affected doc via the SAME per-doc publish lock, so no successful delete
     // response leaves searchable content (in-process; cross-replica epoch
     // coordination is out of scope — see AppState::doc_locks).
@@ -8422,7 +8460,7 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
-    async fn c2_delete_document_serializes_behind_inflight_ingest() {
+    async fn delete_document_serializes_behind_inflight_ingest() {
         std::env::remove_var("KUMBUKUMBU_RAG_API_KEY");
         std::env::set_var("KUMBUKUMBU_RAG_ALLOW_INSECURE", "true");
         let (app, backend, ingest) = ingest_stalled_reingest(None).await;
@@ -8447,7 +8485,7 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
-    async fn c2_delete_collection_serializes_behind_inflight_ingest() {
+    async fn delete_collection_serializes_behind_inflight_ingest() {
         std::env::remove_var("KUMBUKUMBU_RAG_API_KEY");
         std::env::set_var("KUMBUKUMBU_RAG_ALLOW_INSECURE", "true");
         let (app, backend, ingest) = ingest_stalled_reingest(Some("c")).await;
@@ -8478,7 +8516,7 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
-    async fn c2_admin_reset_serializes_behind_inflight_ingest() {
+    async fn admin_reset_serializes_behind_inflight_ingest() {
         std::env::remove_var("KUMBUKUMBU_RAG_API_KEY");
         std::env::set_var("KUMBUKUMBU_RAG_ALLOW_INSECURE", "true");
         let (app, backend, ingest) = ingest_stalled_reingest(None).await;

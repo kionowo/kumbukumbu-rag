@@ -977,7 +977,7 @@ class TestEnterpriseCacheDiskPersistence:
 
 
 class TestCacheDiskMemoryParity:
-    """C8/C11 — the async cache read must return the SAME structure from a
+    """The async cache read must return the SAME structure from a
     disk-cache hit as from a memory-cache hit (no default=str stringification),
     and the async variant must be usable on the query hot path."""
 

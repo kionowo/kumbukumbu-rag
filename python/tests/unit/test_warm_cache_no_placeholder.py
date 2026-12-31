@@ -1,4 +1,4 @@
-"""C10: a warmed cache must never serve a placeholder as a full RAG response.
+"""A warmed cache must never serve a placeholder as a full RAG response.
 
 An initialized pipeline with ``warm_queries`` must still run the real
 pipeline for those queries (returning a valid answer), and a placeholder /

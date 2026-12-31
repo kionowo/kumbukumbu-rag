@@ -1,4 +1,4 @@
-"""C8: graph traversal depth is strictly bounded and per-source neighbor
+"""Graph traversal depth is strictly bounded and per-source neighbor
 cardinality is capped on dense graphs.
 """
 

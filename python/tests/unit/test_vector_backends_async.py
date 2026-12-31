@@ -1,4 +1,4 @@
-"""C6 — synchronous vector-store SDK calls are offloaded to threads so a slow
+"""Synchronous vector-store SDK calls are offloaded to threads so a slow
 vector request never blocks unrelated coroutines."""
 
 from __future__ import annotations

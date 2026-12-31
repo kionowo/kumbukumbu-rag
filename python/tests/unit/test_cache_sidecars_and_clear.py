@@ -1,5 +1,5 @@
-"""C9 — semantic sidecars stay bounded to live entries.
-C10 — clear_cache removes on-disk files; reads return defensive copies."""
+"""Semantic sidecars stay bounded to live entries.
+`clear_cache` removes on-disk files; reads return defensive copies."""
 
 from __future__ import annotations
 

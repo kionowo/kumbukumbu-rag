@@ -1,4 +1,4 @@
-"""C2: semantic cache must not reuse an answer across different retrieval/
+"""Semantic cache must not reuse an answer across different retrieval/
 generation contexts (domain, quality mode, limits), even for an identical
 question with an identical embedding.
 """

@@ -191,7 +191,7 @@ class RAGPipeline:
         app_id: str = "default_app",
         warm_queries: Optional[List[str]] = None,
     ):
-        # Enforce mandatory tenant context (ASMIS pattern)
+        # Enforce mandatory tenant context
         if not tenant_id or not app_id:
             raise ValueError("Tenant ID and App ID are required for isolation")
         self.tenant_id = tenant_id

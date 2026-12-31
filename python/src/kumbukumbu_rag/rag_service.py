@@ -274,7 +274,7 @@ class VectorStoreConfig(BaseModel):
     weaviate_api_key: Optional[str] = None
     class_name: Optional[str] = None
 
-    # Multi-tenancy isolation (ASMIS pattern)
+    # Multi-tenancy isolation
     tenant_id: Optional[str] = None
     app_id: Optional[str] = None
     # Generic namespace for multi-tenancy (derived from tenant_id if not set)
@@ -1836,7 +1836,7 @@ class RAGService:
         embedding_backend: Optional[AsyncEmbeddingBackend] = None,
         vectorstore_adapter: Optional[VectorStoreAdapter] = None,
     ) -> None:
-        # Enforce mandatory tenant context (ASMIS pattern)
+        # Enforce mandatory tenant context
         if not config.tenant_id or not config.app_id:
             raise ValueError("Tenant ID and App ID are required for isolation")
 

@@ -1,4 +1,4 @@
-"""C11 — the checkpointer must be bound to the POOL (pool-aware ownership), not
+"""The checkpointer must be bound to the POOL (pool-aware ownership), not
 to a single connection leased from the pool and retained after it is returned."""
 
 from __future__ import annotations

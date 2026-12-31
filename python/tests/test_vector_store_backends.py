@@ -358,7 +358,7 @@ def test_vector_store_metric_validation():
 
 
 # ---------------------------------------------------------------------------
-# C1 — purge_stale_versions must never delete other tenants' same-doc vectors
+# purge_stale_versions must never delete other tenants' same-doc vectors
 # ---------------------------------------------------------------------------
 
 

@@ -1746,7 +1746,7 @@ class TestEmbeddingProviderWrapper:
 
 
 # ---------------------------------------------------------------------------
-# Regression: fallback vector store field names (Comment 2)
+# Regression: fallback vector store field names
 # ---------------------------------------------------------------------------
 
 
@@ -1804,7 +1804,7 @@ class TestFallbackVectorStoreFieldNames:
 
 
 # ---------------------------------------------------------------------------
-# Regression: document re-ingestion deletes stale chunks (Comment 3)
+# Regression: document re-ingestion deletes stale chunks
 # ---------------------------------------------------------------------------
 
 
@@ -2311,7 +2311,7 @@ class TestPersistentBackendRestartStaleCleanup:
 
         await proc.ingest([DocumentInput(id="doc-1", text="New.")])
 
-        # Versioned staging (C1): stale cleanup uses the backend-native,
+        # Versioned staging: stale cleanup uses the backend-native,
         # tenant+version-scoped delete — a single server-side batch delete with a
         # ``document_version != keep_version`` where-clause — NOT a per-id delete.
         # This is restart-safe and cannot touch another tenant's chunks.
@@ -2450,7 +2450,7 @@ def _proc(vs, embed=None):
 
 
 class TestIngestVersionedStaging:
-    """C2/C3 — versioned staging: upsert the replacement under a new version,
+    """Versioned staging: upsert the replacement under a new version,
     switch, then delete stale. An upsert failure keeps the current version
     queryable; ingestion is bounded/streaming, not corpus-materializing."""
 
@@ -2548,7 +2548,7 @@ class TestIngestVersionedStaging:
 
 
 class TestFacadeIngestLazy:
-    """C11 — RAGService.ingest must stream a lazy normalizing iterator into the
+    """RAGService.ingest must stream a lazy normalizing iterator into the
     processor, not materialize the whole corpus into a list."""
 
     def _service(self):
@@ -2613,7 +2613,7 @@ class TestFacadeIngestLazy:
 
 
 class TestQueryServerSideFilters:
-    """C10 — metadata filters must be applied BEFORE the top-k cut, so a valid
+    """Metadata filters must be applied BEFORE the top-k cut, so a valid
     row that ranks outside the unfiltered global neighbours is still returned."""
 
     @pytest.mark.asyncio
@@ -2664,7 +2664,7 @@ class TestQueryServerSideFilters:
 
 
 class TestStaleVersionSelfHeal:
-    """C9 — the vector store (not a process-local dict) is the visibility
+    """The vector store (not a process-local dict) is the visibility
     boundary: a re-ingest purges EVERY non-current version, so a stale version
     left behind by an earlier failed purge is cleaned on the next ingest."""
 

@@ -1617,7 +1617,7 @@ mod tests {
         assert_eq!(all.points[0].payload.as_ref().unwrap()["_text"], "hello");
     }
 
-    // Comment 2: a globally-closer vector belongs to ANOTHER tenant; the
+    // A globally-closer vector belongs to ANOTHER tenant; the
     // requesting tenant must still receive exactly its own top-k.
     #[tokio::test]
     async fn test_in_memory_scope_filter_excludes_other_tenant() {
@@ -1669,7 +1669,7 @@ mod tests {
         assert_eq!(results[0].id, 2);
     }
 
-    // ── Comment 1: restart durability against a REAL Qdrant instance. ──
+    // ── Restart durability against a REAL Qdrant instance. ──
     // Covers ingest → "restart" (fresh client, same collection) → search
     // reconstructs text from durable payload → re-ingest is idempotent (stable
     // ids, no duplicate points) → delete → clear. Gated on KUMBUKUMBU_RAG_QDRANT_URL.
@@ -1780,7 +1780,7 @@ mod tests {
         store3.clear().await.unwrap();
     }
 
-    // ── Comment 2: the durable `_published` marker excludes staged/superseded
+    // ── The durable `_published` marker excludes staged/superseded
     // chunks BEFORE top-k, in both the in-memory and (below) Qdrant paths. ──
     #[tokio::test]
     async fn test_scope_filter_published_marker_excludes_staged_and_superseded() {
@@ -1863,7 +1863,7 @@ mod tests {
         assert_eq!(store.count().await.unwrap(), 1);
     }
 
-    // ── Comment 1 (live Qdrant): with highly-ranked docmeta + colmeta + chunk
+    // ── Live Qdrant: with highly-ranked docmeta + colmeta + chunk
     // points, a chunk-only search returns EXACTLY the chunk points and preserves
     // top-k cardinality; kind-constrained deletion removes only chunks while an
     // unconstrained scope deletion removes the manifests too. Gated on

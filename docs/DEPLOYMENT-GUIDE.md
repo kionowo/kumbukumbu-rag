@@ -443,7 +443,7 @@ seconds for it.
 | `KUMBUKUMBU_RAG_EMBEDDING_BASE_URL` | No | Overrides the service's URL; required for `compatible`. |
 | `KUMBUKUMBU_RAG_EMBEDDING_DIMENSION` | No | Remote vector size, required when the provider table does not know the model. |
 | `KUMBUKUMBU_RAG_EMBEDDING_PRIVATE_HOSTS` | No | Hosts the key may reach over plain `http://`. |
-| `KUMBUKUMBU_RAG_EMBEDDING_MODEL_PATH` | No | ONNX embedding model directory (formerly `KUMBUKUMBU_EMBEDDING_MODEL_DIR`, still read). Unset → `./models/embedding`, then a sibling ASMIS checkout, are tried in turn. |
+| `KUMBUKUMBU_RAG_EMBEDDING_MODEL_PATH` | No | ONNX embedding model directory (formerly `KUMBUKUMBU_EMBEDDING_MODEL_DIR`, still read). Unset → `./models/embedding` is tried. |
 | `KUMBUKUMBU_RAG_EMBEDDING_MAX_SEQ_LENGTH` | No | Max tokens per text (default `256`; formerly `KUMBUKUMBU_EMBEDDING_MAX_SEQ`). |
 | `KUMBUKUMBU_RAG_EMBEDDING_BATCH_SIZE` | No | Inference batch size (default `32`; formerly `KUMBUKUMBU_EMBEDDING_BATCH_SIZE`). |
 | `KUMBUKUMBU_RAG_EMBEDDING_LOCAL_DIMENSION` | No | Output size of the local model (default `384`). |
@@ -452,7 +452,7 @@ seconds for it.
 | `KUMBUKUMBU_EMBEDDING_BATCH_SIZE` | No | Former name of `KUMBUKUMBU_RAG_EMBEDDING_BATCH_SIZE`, read when that one is unset. |
 
 The provider table (default models, sizes, keys) is the one in
-`kumbukumbu-embeddings`, shared with kumbukumbu-asmis; see its README, "Choosing a backend".
+`kumbukumbu-embeddings`; see its README, "Choosing a backend".
 | `KUMBUKUMBU_RAG_EMBEDDING_REBASELINE` | No | **Escape hatch.** The model recorded against a collection is not the one now running, so the server refuses to start: the two make vectors that sit in different regions of the space, and a search would return wrong neighbours while reporting success. `1` records the running model instead — the stored vectors stay as they are and have to be re-ingested to be worth searching. |
 | `ORT_DYLIB_PATH` | No | Path to `libonnxruntime.so` when it is not on the loader path. ONNX Runtime **≥ 1.25** is required (none is published for Intel Macs: use the Docker image there); against an older one the process hangs during session construction instead of reporting a version error. The image takes it from Microsoft's signed NuGet package, pinned by SHA-512 (GitHub's release archives answer 404 since 2026-11-17). |
 
@@ -460,6 +460,7 @@ The provider table (default models, sizes, keys) is the one in
 
 | Variable | Required | Description |
 |---|---|---|
+| `KUMBUKUMBU_RAG_SEARCH_TEXT_CHARS` | No | Characters of its passage a search result carries (default `100`). `0` returns the whole passage, for a client that hands it to a language model. Reranking always reads the whole passage. |
 | `KUMBUKUMBU_RAG_RERANK_PROVIDER` | No | `local` (ONNX cross-encoder), `remote` (HTTP) or `disabled`. Unset → `remote` when an API URL is set, otherwise `disabled`. |
 | `KUMBUKUMBU_RAG_RERANK_MODEL_DIR` | With `local` | Cross-encoder model directory. |
 | `KUMBUKUMBU_RAG_RERANK_API_URL` | With `remote` | Reranking endpoint. |

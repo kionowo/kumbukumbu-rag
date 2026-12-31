@@ -253,7 +253,7 @@ class TestRAGPipelineBatchQuery:
 
 
 class TestRAGPipelineConcurrentQueryIds:
-    """C10 — under concurrent execution each query must own a stable, distinct
+    """Under concurrent execution each query must own a stable, distinct
     query_id captured at entry, not re-read from the shared aggregate counter
     after awaits. Uses staggered retriever delays so completion order is
     deliberately shuffled relative to start order."""
@@ -945,7 +945,7 @@ class TestRAGPipelineWarmCacheAsync:
 
 
 class TestParseQualityScore:
-    """C10 — the score must come from the anchored Score/Évaluation field, not
+    """The score must come from the anchored Score/Évaluation field, not
     a substring scan that reads '8/10' as a perfect 10."""
 
     def test_english_fraction_is_numerator_not_ten(self):
@@ -976,7 +976,7 @@ class TestParseQualityScore:
 
 
 class TestNormalizeDocs:
-    """C11 — retrieved_docs must be JSON-safe dicts so memory-cache and
+    """`retrieved_docs` must be JSON-safe dicts so memory-cache and
     disk-cache hits carry the identical shape."""
 
     def test_object_docs_become_dicts(self):
@@ -1005,7 +1005,7 @@ class TestNormalizeDocs:
 
 
 class TestBatchQueryBounds:
-    """C7 — batch_query must cap concurrency and reject oversized batches."""
+    """`batch_query` must cap concurrency and reject oversized batches."""
 
     @pytest.mark.asyncio
     async def test_rejects_oversized_batch(self, monkeypatch):

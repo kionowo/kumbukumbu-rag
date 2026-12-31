@@ -20,9 +20,8 @@ def _repo_root() -> pathlib.Path:
     """The repository this guard is about.
 
     `PORTABILITY_REPO_ROOT` first, because a suite may not run where it lives:
-    muundo copies its Python tests to a temporary directory on purpose, so that
-    `import muundo` resolves to the INSTALLED wheel rather than the source tree
-    beside them. From there nothing can be inferred, and a guard that silently
+    copied to a temporary directory, it tests the INSTALLED wheel rather than the
+    source tree beside it. From there nothing can be inferred, and a guard that silently
     scans the wrong tree finds nothing and passes.
 
     Otherwise walk up to the enclosing .git — not `parent.parent`, since test
@@ -61,10 +60,8 @@ _TEXT_METHODS = {"read_text", "write_text"}
 def _python_files():
     """The Python this repository TRACKS.
 
-    `git ls-files` rather than a directory walk: this workspace keeps sibling
-    repositories inside one another's trees, so a walk from the root of one of
-    them reaches code that belongs to the others — and a guard that reports a
-    defect in a repository it does not own is a guard people learn to ignore.
+    `git ls-files` rather than a directory walk, which would reach any other
+    repository checked out inside this one.
     It also skips untracked scratch files, which are nobody's contract.
 
     Falls back to walking when git is unavailable, so the guard still runs from
@@ -149,9 +146,8 @@ def test_every_text_file_operation_declares_its_encoding():
 def test_no_posix_only_import_at_module_scope():
     """A POSIX-only import at module scope is a Windows outage, not a warning.
 
-    It makes the module and every importer unavailable there. naZelo reported
-    itself "not installed" for exactly this reason, while installed and on disk,
-    because the consumer caught the ImportError and blamed the package.
+    It makes the module and every importer unavailable there, and a
+    consumer that catches the ImportError then reports the package as missing.
 
     Conditional forms are fine and not flagged: inside `try/except ImportError`
     with a fallback, or inside the function that needs it.

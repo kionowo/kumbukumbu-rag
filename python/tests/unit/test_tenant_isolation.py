@@ -1,4 +1,4 @@
-"""Unit tests for multi-tenant isolation (ASMIS pattern).
+"""Unit tests for multi-tenant isolation.
 
 Validates that all key RAG components enforce mandatory tenant_id and app_id.
 """

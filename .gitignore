@@ -79,7 +79,6 @@ coverage.xml
 coverage/
 
 # Tool state / runtime
-.jagora/
 dump.rdb
 # Anchored: unanchored, this pattern matches a directory of that name at ANY
 # depth, including inside the source tree, where a new file would never be

@@ -39,12 +39,7 @@ jobs:
       - name: Check formatting
         if: matrix.os == 'ubuntu-latest'
         working-directory: rust
-        # The four packages by name, not `--all`. `cargo fmt --all` reaches
-        # path dependencies, so with the sibling checked out it was checking
-        # `kumbukumbu-embeddings` — another repository, with its own history —
-        # and reporting its formatting as this build's failure. `cargo test`
-        # and `cargo clippy` take `--all` to mean workspace members only, so
-        # they are left alone.
+        # By name: `--all` would also reach path dependencies.
         run: |
           cargo fmt -p kumbukumbu-rag-core -p kumbukumbu-rag \
                     -p kumbukumbu-rag-cli -p kumbukumbu-rag-server -- --check

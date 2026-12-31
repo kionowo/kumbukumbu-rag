@@ -159,7 +159,7 @@ export RUST_LOG=info
 export KUMBUKUMBU_RAG_EMBEDDING_PROVIDER=local
 
 # Local: ONNX model directory (contains model.onnx + tokenizer.json)
-# Default: auto-detected from ./models/embedding/ or ../kumbukumbu-asmis/models/embedding/
+# Default: auto-detected from ./models/embedding/
 export KUMBUKUMBU_RAG_EMBEDDING_MODEL_PATH=/path/to/models/embedding
 
 # Local: max tokens per text (default: 256; 128 for the multilingual MiniLM)
@@ -427,6 +427,10 @@ Content-Type: application/json
   "latency_ms": 12.34
 }
 ```
+
+`text` is the first 100 characters of the passage found.
+`KUMBUKUMBU_RAG_SEARCH_TEXT_CHARS` changes that number; `0` returns the whole
+passage, which is what a language model needs.
 
 #### Search in Collection
 ```bash
