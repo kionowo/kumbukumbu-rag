@@ -14,6 +14,18 @@ pub trait Reranker: Send + Sync {
     /// Rerank results based on query
     fn rerank(&self, query: &str, results: Vec<ScoredResult>) -> Vec<ScoredResult>;
 
+    /// Rerank results, or say why they could not be scored.
+    ///
+    /// The default calls [`rerank`](Self::rerank), which answers without scores
+    /// when its model or its service fails.
+    fn try_rerank(
+        &self,
+        query: &str,
+        results: Vec<ScoredResult>,
+    ) -> crate::Result<Vec<ScoredResult>> {
+        Ok(self.rerank(query, results))
+    }
+
     /// Name of the reranker
     fn name(&self) -> &str;
 }
@@ -56,40 +68,69 @@ impl CrossEncoderReranker {
     }
 }
 
-impl Reranker for CrossEncoderReranker {
-    fn rerank(&self, query: &str, mut results: Vec<ScoredResult>) -> Vec<ScoredResult> {
-        // Batch the scorable results through ONE model call (results without
-        // a text payload keep their vector score, as before). Texts are
-        // copied out so the scores can be written back without aliasing.
-        let scorable: Vec<(usize, String)> = results
-            .iter()
-            .enumerate()
-            .filter_map(|(i, r)| {
-                r.payload
-                    .as_ref()
-                    .and_then(|p| p.get("text").and_then(|t| t.as_str()))
-                    .map(|t| (i, t.to_string()))
-            })
-            .collect();
-
-        if !scorable.is_empty() {
-            let texts: Vec<&str> = scorable.iter().map(|(_, t)| t.as_str()).collect();
-            if let Ok(scores) = self.backend.score_batch(query, &texts) {
-                if scores.len() == scorable.len() {
-                    for ((i, _), score) in scorable.iter().zip(scores) {
-                        results[*i].score = score;
-                    }
-                }
-            }
+/// `results` with the scores `score` gives their texts, best first. A result
+/// without a text keeps the score it came with.
+fn rescore(
+    mut results: Vec<ScoredResult>,
+    score: impl FnOnce(&[&str]) -> crate::Result<Vec<f32>>,
+) -> crate::Result<Vec<ScoredResult>> {
+    let (places, texts): (Vec<usize>, Vec<&str>) = results
+        .iter()
+        .enumerate()
+        .filter_map(|(at, r)| Some((at, r.payload.as_ref()?.get("text")?.as_str()?)))
+        .unzip();
+    if !texts.is_empty() {
+        let scores = score(&texts)?;
+        if scores.len() != places.len() {
+            return Err(crate::Error::QueryError(format!(
+                "the reranker scored {} texts out of {}",
+                scores.len(),
+                places.len()
+            )));
         }
+        for (at, score) in places.into_iter().zip(scores) {
+            results[at].score = score;
+        }
+    }
+    best_first(&mut results);
+    Ok(results)
+}
 
-        // Re-sort by new scores
-        results.sort_by(|a, b| {
-            b.score
-                .partial_cmp(&a.score)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
-        results
+fn best_first(results: &mut [ScoredResult]) {
+    results.sort_by(|a, b| {
+        b.score
+            .partial_cmp(&a.score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+}
+
+/// `try_rerank`, and the results as they were scored before when it fails.
+fn rerank_or_keep(
+    reranker: &impl Reranker,
+    query: &str,
+    mut results: Vec<ScoredResult>,
+) -> Vec<ScoredResult> {
+    match reranker.try_rerank(query, results.clone()) {
+        Ok(reranked) => reranked,
+        Err(e) => {
+            tracing::warn!(reranker = reranker.name(), error = %e, "reranking failed");
+            best_first(&mut results);
+            results
+        }
+    }
+}
+
+impl Reranker for CrossEncoderReranker {
+    fn rerank(&self, query: &str, results: Vec<ScoredResult>) -> Vec<ScoredResult> {
+        rerank_or_keep(self, query, results)
+    }
+
+    fn try_rerank(
+        &self,
+        query: &str,
+        results: Vec<ScoredResult>,
+    ) -> crate::Result<Vec<ScoredResult>> {
+        rescore(results, |texts| self.backend.score_batch(query, texts))
     }
 
     fn name(&self) -> &str {
@@ -125,11 +166,11 @@ impl RemoteReranker {
     /// POST { api_url }
     ///   { "query": "...", "documents": ["...", "..."] }
     /// -> { "scores": [f32, f32, ...] }
-    fn call_api(&self, query: &str, texts: &[&str]) -> Vec<f32> {
+    fn call_api(&self, query: &str, texts: &[&str]) -> crate::Result<Vec<f32>> {
         // For tests and offline usage, support a special mock scheme that does not
         // perform any real network calls.
         if self.api_url.starts_with("mock://") {
-            return texts
+            return Ok(texts
                 .iter()
                 .map(|text| {
                     let q = query.to_lowercase();
@@ -140,7 +181,7 @@ impl RemoteReranker {
                         0.0
                     }
                 })
-                .collect();
+                .collect());
         }
 
         #[derive(Serialize)]
@@ -154,7 +195,12 @@ impl RemoteReranker {
             scores: Vec<f32>,
         }
 
-        let client = reqwest::blocking::Client::new();
+        let failed = |e: reqwest::Error| crate::Error::QueryError(format!("reranker: {e}"));
+        // A redirect would send the query and the passages to another host.
+        let client = reqwest::blocking::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(failed)?;
 
         let mut request = client.post(&self.api_url).json(&RequestBody {
             query,
@@ -166,56 +212,29 @@ impl RemoteReranker {
             request = request.bearer_auth(key);
         }
 
-        let response = match request.send() {
-            Ok(resp) => resp,
-            Err(_) => return vec![0.0; texts.len()],
-        };
-
-        let response = match response.error_for_status() {
-            Ok(resp) => resp,
-            Err(_) => return vec![0.0; texts.len()],
-        };
-
-        let parsed: Result<ResponseBody, _> = response.json();
-        match parsed {
-            Ok(body) if body.scores.len() == texts.len() => body.scores,
-            _ => vec![0.0; texts.len()],
+        let response = request.send().map_err(failed)?;
+        let response = response.error_for_status().map_err(failed)?;
+        if response.status().is_redirection() {
+            return Err(crate::Error::QueryError(format!(
+                "reranker: {} answers with a redirect; configure its final address",
+                self.api_url
+            )));
         }
+        Ok(response.json::<ResponseBody>().map_err(failed)?.scores)
     }
 }
 
 impl Reranker for RemoteReranker {
-    fn rerank(&self, query: &str, mut results: Vec<ScoredResult>) -> Vec<ScoredResult> {
-        let texts: Vec<&str> = results
-            .iter()
-            .filter_map(|r| {
-                r.payload
-                    .as_ref()
-                    .and_then(|p| p.get("text").and_then(|t| t.as_str()))
-            })
-            .collect();
+    fn rerank(&self, query: &str, results: Vec<ScoredResult>) -> Vec<ScoredResult> {
+        rerank_or_keep(self, query, results)
+    }
 
-        if texts.is_empty() {
-            return results;
-        }
-
-        // Get scores from remote API
-        let remote_scores = self.call_api(query, &texts);
-
-        // Update result scores
-        for (i, result) in results.iter_mut().enumerate() {
-            if i < remote_scores.len() {
-                result.score = remote_scores[i];
-            }
-        }
-
-        // Re-sort by new scores
-        results.sort_by(|a, b| {
-            b.score
-                .partial_cmp(&a.score)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
-        results
+    fn try_rerank(
+        &self,
+        query: &str,
+        results: Vec<ScoredResult>,
+    ) -> crate::Result<Vec<ScoredResult>> {
+        rescore(results, |texts| self.call_api(query, texts))
     }
 
     fn name(&self) -> &str {
@@ -357,5 +376,73 @@ mod tests {
         // After reranking, should be sorted by new scores
         assert!(reranked[0].score >= reranked[1].score);
         assert!(reranked[1].score >= reranked[2].score);
+    }
+
+    /// A server that answers every request with `answer`; its address.
+    fn answering(answer: String) -> String {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let _ = stream.read(&mut [0; 4096]);
+                let _ = stream.write_all(answer.as_bytes());
+            }
+        });
+        address
+    }
+
+    fn http(status: &str, headers: &str, body: &str) -> String {
+        format!(
+            "HTTP/1.1 {status}\r\n{headers}content-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    fn scored(id: u64, score: f32, text: Option<&str>) -> ScoredResult {
+        ScoredResult {
+            id,
+            score,
+            payload: text.map(|t| serde_json::json!({ "text": t })),
+        }
+    }
+
+    #[test]
+    fn a_remote_failure_is_said_and_keeps_the_scores() {
+        for answer in [
+            http("500 Internal Server Error", "", ""),
+            http("200 OK", "", "not json"),
+            http("200 OK", "", r#"{"scores":[1.0]}"#),
+        ] {
+            let reranker = RemoteReranker::new(&answering(answer));
+            let results = vec![scored(1, 0.2, Some("a")), scored(2, 0.8, Some("b"))];
+            assert!(reranker.try_rerank("q", results.clone()).is_err());
+            let kept = reranker.rerank("q", results);
+            assert_eq!((kept[0].id, kept[0].score), (2, 0.8));
+        }
+    }
+
+    #[test]
+    fn a_remote_score_goes_to_the_text_it_scores() {
+        let body = r#"{"scores":[0.1,0.9]}"#;
+        let reranker = RemoteReranker::new(&answering(http("200 OK", "", body)));
+        let results = vec![
+            scored(1, 0.5, None),
+            scored(2, 0.0, Some("a")),
+            scored(3, 0.0, Some("b")),
+        ];
+        let reranked = reranker.try_rerank("q", results).unwrap();
+        let ids: Vec<u64> = reranked.iter().map(|r| r.id).collect();
+        assert_eq!(ids, [3, 1, 2]);
+    }
+
+    #[test]
+    fn a_redirect_does_not_take_the_passages_elsewhere() {
+        let elsewhere = answering(http("200 OK", "", r#"{"scores":[1.0]}"#));
+        let to = format!("location: {elsewhere}\r\n");
+        let reranker = RemoteReranker::new(&answering(http("307 Temporary Redirect", &to, "")));
+        let refused = reranker.try_rerank("q", vec![scored(1, 0.5, Some("a"))]);
+        assert!(refused.unwrap_err().to_string().contains("redirect"));
     }
 }

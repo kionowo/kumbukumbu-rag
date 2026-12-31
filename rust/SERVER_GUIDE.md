@@ -428,9 +428,11 @@ Content-Type: application/json
 }
 ```
 
-`text` is the whole passage found, at most the `chunk_size` of its ingestion.
-`KUMBUKUMBU_RAG_SEARCH_TEXT_CHARS` cuts it, for a client that only shows a
-preview.
+`text` is the whole passage found, at most the `chunk_size` of its ingestion. A
+document stored in one piece by `POST /documents` is one passage: its text is cut
+at 8192 characters. `KUMBUKUMBU_RAG_SEARCH_TEXT_CHARS` changes that limit.
+
+A search that fails answers with an `error` that says why.
 
 #### Search in Collection
 ```bash

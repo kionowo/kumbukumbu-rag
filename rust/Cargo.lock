@@ -1547,8 +1547,8 @@ dependencies = [
 
 [[package]]
 name = "kumbukumbu-embeddings"
-version = "0.1.0"
-source = "git+https://github.com/kionowo/kumbukumbu-embeddings?rev=e664d2c#e664d2ccd155230daaef5d739f85dcc4ae59dd44"
+version = "0.1.1"
+source = "git+https://github.com/kionowo/kumbukumbu-embeddings?rev=bbc62e8#bbc62e8e4486793be8e6274a3621a2629b3f262f"
 dependencies = [
  "async-trait",
  "blake3",
@@ -2203,7 +2203,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ad9c5423459fa2f729b8d9235fab810aa29628b171467744fc86d21460ad70d"
 dependencies = [
  "anyhow",
- "itertools 0.15.0",
+ "itertools 0.13.0",
  "proc-macro2",
  "quote",
  "syn 2.0.119",

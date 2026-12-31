@@ -274,6 +274,23 @@ fn ingest_refused(code: StatusCode, message: String) -> (StatusCode, Json<Ingest
     )
 }
 
+/// The request without the documents another one of it replaces: an id sent twice
+/// means its last text, as if it had come in two requests. Both stored, the first
+/// would be out of reach of every later delete, and still be found.
+fn last_of_each_id(mut request: IngestRequest) -> IngestRequest {
+    let last: HashMap<String, usize> = request
+        .documents
+        .iter()
+        .enumerate()
+        .map(|(at, doc)| (doc.id.clone(), at))
+        .collect();
+    let mut at = 0..;
+    request
+        .documents
+        .retain(|doc| at.next() == last.get(&doc.id).copied());
+    request
+}
+
 /// Validate an ingest request against the limits. Returns the HTTP status +
 /// message to reject with, or ``None`` when the request is acceptable.
 fn validate_ingest(request: &IngestRequest) -> Option<(StatusCode, String)> {
@@ -437,6 +454,27 @@ struct SearchResponse {
     /// True when the results were reranked by the configured reranker.
     #[serde(default)]
     reranked: bool,
+    /// Why there are no results, when the search failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
+fn search_failed(
+    code: StatusCode,
+    query: String,
+    error: &str,
+) -> (StatusCode, Json<SearchResponse>) {
+    let error = Some(error.to_string());
+    (
+        code,
+        Json(SearchResponse {
+            query,
+            results: vec![],
+            latency_ms: 0.0,
+            reranked: false,
+            error,
+        }),
+    )
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -679,6 +717,9 @@ struct ChunkPt {
     has_kind: bool,
     /// Current durable `_published` marker (absent ⇒ needs migration).
     published: Option<bool>,
+    /// Written by a build that writes manifests: it stamps every chunk with a
+    /// `_version` and a `_published`.
+    of_a_manifest: bool,
 }
 
 /// A chunk of a document that predates manifests, read whole to be migrated.
@@ -780,6 +821,8 @@ impl Restored {
                 doc_key: key,
                 has_kind: kind.is_some(),
                 published: payload.get("_published").and_then(|v| v.as_bool()),
+                of_a_manifest: payload.get("_version").is_some()
+                    && payload.get("_published").is_some(),
             }),
         }
     }
@@ -900,7 +943,7 @@ impl VectorStore {
     async fn hydrate(&mut self) -> HydrationReport {
         // Everything the passes below read, and nothing a corpus is heavy with:
         // no text, no user metadata.
-        const FIELDS: [&str; 10] = [
+        const FIELDS: [&str; 11] = [
             "_kind",
             "_tenant_id",
             "_app_id",
@@ -911,6 +954,7 @@ impl VectorStore {
             "_created_at",
             "_embedding_recipe",
             "_published",
+            "_version",
         ];
         // The backend is a handle of its own, so the scan can write to `self`.
         let backend = self.backend.clone();
@@ -967,6 +1011,17 @@ impl VectorStore {
             if manifest_doc_keys.contains(&c.doc_key) {
                 // Doc has a manifest but this id isn't in it → old-version orphan.
                 orphans.push(c.id);
+                continue;
+            }
+            if c.of_a_manifest {
+                // Its manifest was never written, or is gone: an ingest that was
+                // interrupted and never acknowledged, or a document deleted since.
+                // Unpublished, it is invisible and may belong to an ingest still
+                // running elsewhere: left alone. Published, it would be found.
+                // After a partial scan the manifest may just not have been met.
+                if complete && c.published == Some(true) {
+                    orphans.push(c.id);
+                }
                 continue;
             }
             // Legacy doc without a manifest: migrated below.
@@ -1111,6 +1166,22 @@ impl VectorStore {
                 reason.get_or_insert_with(|| format!("marker reconciliation failed: {e}"));
             }
         }
+        // Manifests first: a chunk marked published with no manifest is one to
+        // remove, so a crash in between must not leave a migrated one that way.
+        if !migration_manifests.is_empty() {
+            let n = migration_manifests.len();
+            if let Err(e) = self.backend.upsert_batch(migration_manifests).await {
+                migration_ok = false;
+                tracing::error!(error = %e, count = n,
+                    "hydrate: synthesizing legacy manifests failed");
+                reason.get_or_insert_with(|| format!("legacy manifest synthesis failed: {e}"));
+            } else {
+                tracing::info!(
+                    count = n,
+                    "hydrate: migrated legacy documents (manifests synthesized)"
+                );
+            }
+        }
         if !migration_backtag.is_empty() {
             if let Err(e) = self
                 .backend
@@ -1124,20 +1195,6 @@ impl VectorStore {
                 tracing::error!(error = %e, count = migration_backtag.len(),
                     "hydrate: legacy chunk back-tag failed");
                 reason.get_or_insert_with(|| format!("legacy back-tag failed: {e}"));
-            }
-        }
-        if !migration_manifests.is_empty() {
-            let n = migration_manifests.len();
-            if let Err(e) = self.backend.upsert_batch(migration_manifests).await {
-                migration_ok = false;
-                tracing::error!(error = %e, count = n,
-                    "hydrate: synthesizing legacy manifests failed");
-                reason.get_or_insert_with(|| format!("legacy manifest synthesis failed: {e}"));
-            } else {
-                tracing::info!(
-                    count = n,
-                    "hydrate: migrated legacy documents (manifests synthesized)"
-                );
             }
         }
 
@@ -1276,6 +1333,18 @@ struct AppState {
     /// introduced; running multiple replicas against one Qdrant target without
     /// external coordination can still race publish vs delete across processes.
     doc_locks: Arc<std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+}
+
+/// `work`, carried through even when the client that asked for it is gone: the
+/// server drops a request whose connection closes, and a write dropped halfway
+/// leaves a document out of search, or listed without its content.
+async fn to_the_end<T: Send + 'static>(
+    work: impl std::future::Future<Output = T> + Send + 'static,
+) -> T {
+    match tokio::spawn(work).await {
+        Ok(done) => done,
+        Err(e) => std::panic::resume_unwind(e.into_panic()),
+    }
 }
 
 /// Acquire the per-doc publish locks for `keys` (deduplicated and sorted so a
@@ -1521,46 +1590,34 @@ async fn require_api_key(State(state): State<AppState>, request: Request, next: 
 // Tenant Scope Middleware
 // ============================================================================
 
-/// Extracts tenant and app identity from request headers and attaches
-/// a `TenantScope` to request extensions for downstream handlers.
+/// Attaches the tenant, application and workspace the headers name.
 ///
-/// The tenant/app come from the request headers (trusted-caller model); WHO
-/// the caller authenticated with a per-tenant credential), the scope headers
-/// **must** match the authenticated identity — any mismatch is rejected with
-/// 403 Forbidden. This prevents authenticated callers from impersonating
-/// other tenants by simply changing scope headers.
+/// They are trusted: WHO may act as which tenant is the gateway's job (see
+/// `enforce_trusted_gateway_boundary`). A name that cannot be read is refused.
+/// Taken for absent, it would put one tenant's documents in the default tenant,
+/// or open every workspace to a caller who named one.
 async fn extract_tenant_scope(mut request: Request, next: Next) -> Response {
-    let header_tenant = request
-        .headers()
-        .get("x-tenant-id")
-        .and_then(|v| v.to_str().ok())
-        .filter(|s| !s.is_empty())
-        .unwrap_or("default_tenant")
-        .to_string();
-
-    let header_app = request
-        .headers()
-        .get("x-app-id")
-        .and_then(|v| v.to_str().ok())
-        .filter(|s| !s.is_empty())
-        .unwrap_or("default_app")
-        .to_string();
-
-    // Trusted-caller model: the tenant/app come from the headers, trusted.
-    // The engine provides native per-tenant DATA isolation (documents are
-    // scoped by tenant/app); enforcing WHO may act as which tenant is the SaaS
-    // gateway's responsibility (see enforce_trusted_gateway_boundary).
-    let header_workspace = request
-        .headers()
-        .get("x-workspace-id")
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-
+    let mut names = [None, None, None];
+    for (name, header) in names
+        .iter_mut()
+        .zip(["x-tenant-id", "x-app-id", "x-workspace-id"])
+    {
+        let Some(value) = request.headers().get(header) else {
+            continue;
+        };
+        let Ok(value) = value.to_str() else {
+            let error = format!("the {header} header must be ASCII");
+            return (StatusCode::BAD_REQUEST, Json(ErrorResponse { error })).into_response();
+        };
+        *name = Some(value.to_string()).filter(|v| !v.is_empty());
+    }
+    let [tenant, app, workspace] = names;
     request.extensions_mut().insert(TenantScope {
-        tenant_id: header_tenant,
-        app_id: header_app,
-        workspace_id: header_workspace,
+        tenant_id: tenant.unwrap_or_else(|| "default_tenant".to_string()),
+        app_id: app.unwrap_or_else(|| "default_app".to_string()),
+        workspace_id: workspace
+            .map(|w| w.trim().to_string())
+            .filter(|w| !w.is_empty()),
     });
 
     next.run(request).await
@@ -2255,6 +2312,7 @@ async fn ingest_handler(
     }
 
     let docs_count = request.documents.len();
+    let request = last_of_each_id(request);
 
     // Phase 1: chunk all documents and collect texts for embedding (no lock held)
     struct ChunkInfo {
@@ -2397,6 +2455,8 @@ async fn ingest_handler(
     };
     let backend = { state.store.read().await.backend.clone() };
 
+    // From here on, even if the client leaves.
+    to_the_end(async move {
     // Serialize the stage → publish → GC section per document so two concurrent
     // ingests of the SAME doc cannot publish out of order (last publish wins);
     // different docs proceed concurrently. Held until the function returns.
@@ -2669,6 +2729,8 @@ async fn ingest_handler(
             chunks_created: total_chunks,
         }),
     )
+    })
+    .await
 }
 
 async fn ingest_batch_handler(
@@ -2684,11 +2746,12 @@ async fn ingest_batch_handler(
 // Search Handlers
 // ============================================================================
 
-/// How many characters of its passage a search result carries. 0, the default, is
-/// all of them: a passage is already no longer than the `chunk_size` it was
-/// ingested with.
+/// How many characters of its passage a search result carries; 0 is all of them.
+/// The default is the largest chunk an ingest may ask for, so every ingested
+/// passage is whole, while a document stored in one piece by `POST /documents`
+/// does not come back entire with each search that finds it.
 fn search_text_chars() -> usize {
-    match env_usize("KUMBUKUMBU_RAG_SEARCH_TEXT_CHARS", 0) {
+    match env_usize("KUMBUKUMBU_RAG_SEARCH_TEXT_CHARS", max_chunk_size_limit()) {
         0 => usize::MAX,
         chars => chars,
     }
@@ -2780,14 +2843,10 @@ fn resolve_reranker(
                  set {RERANK_PROVIDER_ENV}=local (baked ONNX cross-encoder) or \
                  {RERANK_PROVIDER_ENV}=remote + {RERANK_API_URL_ENV} to enable reranking"
             );
-            Err((
+            Err(search_failed(
                 StatusCode::NOT_IMPLEMENTED,
-                Json(SearchResponse {
-                    query: request.query.clone(),
-                    results: vec![],
-                    latency_ms: 0.0,
-                    reranked: false,
-                }),
+                request.query.clone(),
+                "reranking was asked for, but this server has no reranker",
             ))
         }
     }
@@ -2817,9 +2876,10 @@ async fn apply_rerank(
         })
         .collect();
 
-    let reranked = tokio::task::spawn_blocking(move || reranker.rerank(&query, scored))
+    let reranked = tokio::task::spawn_blocking(move || reranker.try_rerank(&query, scored))
         .await
-        .map_err(|e| tracing::error!(error = %e, "rerank task panicked or was cancelled"))?;
+        .map_err(|e| tracing::error!(error = %e, "rerank task panicked or was cancelled"))?
+        .map_err(|e| tracing::error!(error = %e, "reranking failed"))?;
 
     let mut candidates: Vec<Option<SearchCandidate>> = candidates.into_iter().map(Some).collect();
     Ok(reranked
@@ -2854,25 +2914,17 @@ async fn search_handler(
     {
         Ok(mut e) if !e.is_empty() => e.remove(0),
         Ok(_) => {
-            return (
+            return search_failed(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                Json(SearchResponse {
-                    query: request.query,
-                    results: vec![],
-                    latency_ms: 0.0,
-                    reranked: false,
-                }),
+                request.query,
+                "the query could not be embedded",
             )
         }
         Err(_) => {
-            return (
+            return search_failed(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                Json(SearchResponse {
-                    query: request.query,
-                    results: vec![],
-                    latency_ms: 0.0,
-                    reranked: false,
-                }),
+                request.query,
+                "the query could not be embedded",
             )
         }
     };
@@ -2905,7 +2957,7 @@ async fn search_handler(
             // Filtering is server-side now, so fetch k directly (over-fetch only
             // for rerank candidate quality when a reranker is configured).
             let fetch_k = if reranker.is_some() {
-                request.k * 3
+                request.k.saturating_mul(3)
             } else {
                 request.k
             };
@@ -2916,14 +2968,10 @@ async fn search_handler(
                 Ok(r) => r,
                 Err(e) => {
                     tracing::error!(error = %e, "vector backend search failed");
-                    return (
+                    return search_failed(
                         StatusCode::INTERNAL_SERVER_ERROR,
-                        Json(SearchResponse {
-                            query: request.query,
-                            results: vec![],
-                            latency_ms: 0.0,
-                            reranked: false,
-                        }),
+                        request.query,
+                        "the vector store could not be searched",
                     );
                 }
             };
@@ -2937,14 +2985,10 @@ async fn search_handler(
         Some(rr) => match apply_rerank(rr, request.query.clone(), candidates, request.k).await {
             Ok(res) => (res, true),
             Err(()) => {
-                return (
+                return search_failed(
                     StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(SearchResponse {
-                        query: request.query,
-                        results: vec![],
-                        latency_ms: 0.0,
-                        reranked: false,
-                    }),
+                    request.query,
+                    "the reranker failed",
                 )
             }
         },
@@ -2981,6 +3025,7 @@ async fn search_handler(
             results,
             latency_ms: latency,
             reranked,
+            error: None,
         }),
     )
 }
@@ -3006,14 +3051,10 @@ async fn search_collection_handler(
     {
         Ok(mut e) if !e.is_empty() => e.remove(0),
         Ok(_) | Err(_) => {
-            return (
+            return search_failed(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                Json(SearchResponse {
-                    query: request.query,
-                    results: vec![],
-                    latency_ms: 0.0,
-                    reranked: false,
-                }),
+                request.query,
+                "the query could not be embedded",
             )
         }
     };
@@ -3038,7 +3079,7 @@ async fn search_collection_handler(
 
         if dim > 0 {
             let fetch_k = if reranker.is_some() {
-                request.k * 3
+                request.k.saturating_mul(3)
             } else {
                 request.k
             };
@@ -3049,14 +3090,10 @@ async fn search_collection_handler(
                 Ok(r) => r,
                 Err(e) => {
                     tracing::error!(error = %e, collection = %collection, "vector backend search failed");
-                    return (
+                    return search_failed(
                         StatusCode::INTERNAL_SERVER_ERROR,
-                        Json(SearchResponse {
-                            query: request.query,
-                            results: vec![],
-                            latency_ms: 0.0,
-                            reranked: false,
-                        }),
+                        request.query,
+                        "the vector store could not be searched",
                     );
                 }
             };
@@ -3070,14 +3107,10 @@ async fn search_collection_handler(
         Some(rr) => match apply_rerank(rr, request.query.clone(), candidates, request.k).await {
             Ok(res) => (res, true),
             Err(()) => {
-                return (
+                return search_failed(
                     StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(SearchResponse {
-                        query: request.query,
-                        results: vec![],
-                        latency_ms: 0.0,
-                        reranked: false,
-                    }),
+                    request.query,
+                    "the reranker failed",
                 )
             }
         },
@@ -3114,6 +3147,7 @@ async fn search_collection_handler(
             results,
             latency_ms: latency,
             reranked,
+            error: None,
         }),
     )
 }
@@ -3303,6 +3337,8 @@ async fn upsert_document_handler(
         &input.collection,
     );
 
+    // From here on, even if the client leaves.
+    to_the_end(async move {
     // Serialize stage → publish → GC for this doc key (last publish wins). Held
     // until the function returns.
     let _publish_lock = lock_doc_keys(&state, std::slice::from_ref(&doc_scoped_key)).await;
@@ -3473,6 +3509,8 @@ async fn upsert_document_handler(
         .fetch_add(1, Ordering::Relaxed);
 
     (StatusCode::CREATED, Json(document)).into_response()
+    })
+    .await
 }
 
 async fn delete_document_handler(
@@ -3480,6 +3518,7 @@ async fn delete_document_handler(
     Extension(scope): Extension<TenantScope>,
     Path(id): Path<String>,
 ) -> Response {
+    to_the_end(async move {
     let key = scoped_key(&scope, &id);
 
     // Coordinate with ingestion: take the SAME per-doc publish lock
@@ -3555,6 +3594,8 @@ async fn delete_document_handler(
     }
 
     (StatusCode::OK, Json(serde_json::json!({ "success": true }))).into_response()
+    })
+    .await
 }
 
 // ============================================================================
@@ -3588,91 +3629,94 @@ async fn create_collection_handler(
     Extension(scope): Extension<TenantScope>,
     Json(request): Json<CreateCollectionRequest>,
 ) -> Response {
-    let key = scoped_key(&scope, &request.name);
+    to_the_end(async move {
+        let key = scoped_key(&scope, &request.name);
 
-    // Fast conflict check + backend handle under a SHORT read lock.
-    let backend = {
-        let store = state.store.read().await;
-        if store.collections.contains_key(&key) {
-            return (
-                StatusCode::CONFLICT,
-                Json(ErrorResponse {
-                    error: format!("Collection '{}' already exists", request.name),
-                }),
-            )
-                .into_response();
+        // Fast conflict check + backend handle under a SHORT read lock.
+        let backend = {
+            let store = state.store.read().await;
+            if store.collections.contains_key(&key) {
+                return (
+                    StatusCode::CONFLICT,
+                    Json(ErrorResponse {
+                        error: format!("Collection '{}' already exists", request.name),
+                    }),
+                )
+                    .into_response();
+            }
+            store.backend.clone()
+        };
+
+        let collection = Collection {
+            name: request.name.clone(),
+            document_count: 0,
+            created_at: now_rfc3339(),
+            tenant_id: scope.tenant_id.clone(),
+            app_id: scope.app_id.clone(),
+            workspace_id: scope.workspace_id.clone(),
+            embedding_recipe: Some(state.embedder.name().to_string()),
+        };
+
+        // Persist an authoritative collection MANIFEST FIRST (durable-first, so the
+        // created_at timestamp survives a restart). Fail closed if it does not land.
+        let mut cm = HashMap::new();
+        cm.insert("_kind".to_string(), serde_json::json!(KIND_COLMETA));
+        cm.insert(
+            "_collection".to_string(),
+            serde_json::json!(collection.name),
+        );
+        cm.insert(
+            "_tenant_id".to_string(),
+            serde_json::json!(collection.tenant_id),
+        );
+        cm.insert("_app_id".to_string(), serde_json::json!(collection.app_id));
+        cm.insert(
+            "_created_at".to_string(),
+            serde_json::json!(collection.created_at),
+        );
+        if let Some(ref ws) = collection.workspace_id {
+            cm.insert("_workspace_id".to_string(), serde_json::json!(ws));
         }
-        store.backend.clone()
-    };
-
-    let collection = Collection {
-        name: request.name.clone(),
-        document_count: 0,
-        created_at: now_rfc3339(),
-        tenant_id: scope.tenant_id.clone(),
-        app_id: scope.app_id.clone(),
-        workspace_id: scope.workspace_id.clone(),
-        embedding_recipe: Some(state.embedder.name().to_string()),
-    };
-
-    // Persist an authoritative collection MANIFEST FIRST (durable-first, so the
-    // created_at timestamp survives a restart). Fail closed if it does not land.
-    let mut cm = HashMap::new();
-    cm.insert("_kind".to_string(), serde_json::json!(KIND_COLMETA));
-    cm.insert(
-        "_collection".to_string(),
-        serde_json::json!(collection.name),
-    );
-    cm.insert(
-        "_tenant_id".to_string(),
-        serde_json::json!(collection.tenant_id),
-    );
-    cm.insert("_app_id".to_string(), serde_json::json!(collection.app_id));
-    cm.insert(
-        "_created_at".to_string(),
-        serde_json::json!(collection.created_at),
-    );
-    if let Some(ref ws) = collection.workspace_id {
-        cm.insert("_workspace_id".to_string(), serde_json::json!(ws));
-    }
-    // The recipe goes in the DURABLE manifest, not only in memory: it is what
-    // the startup guard compares the running model against after a restart.
-    if let Some(ref recipe) = collection.embedding_recipe {
-        cm.insert("_embedding_recipe".to_string(), serde_json::json!(recipe));
-    }
-    let manifest = kumbukumbu_rag_core::Point {
-        id: kumbukumbu_rag_core::collection_manifest_point_id(&key),
-        vector: manifest_sentinel_vector(),
-        payload: serde_json::to_value(&cm).ok(),
-    };
-    if let Err(e) = sem_upsert(&state, &backend, vec![manifest]).await {
-        tracing::error!(error = %e, collection = %request.name,
+        // The recipe goes in the DURABLE manifest, not only in memory: it is what
+        // the startup guard compares the running model against after a restart.
+        if let Some(ref recipe) = collection.embedding_recipe {
+            cm.insert("_embedding_recipe".to_string(), serde_json::json!(recipe));
+        }
+        let manifest = kumbukumbu_rag_core::Point {
+            id: kumbukumbu_rag_core::collection_manifest_point_id(&key),
+            vector: manifest_sentinel_vector(),
+            payload: serde_json::to_value(&cm).ok(),
+        };
+        if let Err(e) = sem_upsert(&state, &backend, vec![manifest]).await {
+            tracing::error!(error = %e, collection = %request.name,
             "create_collection: manifest persist failed; failing closed (503)");
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(ErrorResponse {
-                error: format!("Collection not persisted durably; retry: {e}"),
-            }),
-        )
-            .into_response();
-    }
-
-    // Manifest durable — publish in-memory (re-check conflict to close the race).
-    {
-        let mut store = state.store.write().await;
-        if store.collections.contains_key(&key) {
             return (
-                StatusCode::CONFLICT,
+                StatusCode::SERVICE_UNAVAILABLE,
                 Json(ErrorResponse {
-                    error: format!("Collection '{}' already exists", request.name),
+                    error: format!("Collection not persisted durably; retry: {e}"),
                 }),
             )
                 .into_response();
         }
-        store.collections.insert(key, collection.clone());
-    }
 
-    (StatusCode::CREATED, Json(collection)).into_response()
+        // Manifest durable — publish in-memory (re-check conflict to close the race).
+        {
+            let mut store = state.store.write().await;
+            if store.collections.contains_key(&key) {
+                return (
+                    StatusCode::CONFLICT,
+                    Json(ErrorResponse {
+                        error: format!("Collection '{}' already exists", request.name),
+                    }),
+                )
+                    .into_response();
+            }
+            store.collections.insert(key, collection.clone());
+        }
+
+        (StatusCode::CREATED, Json(collection)).into_response()
+    })
+    .await
 }
 
 async fn get_collection_handler(
@@ -3712,106 +3756,115 @@ async fn delete_collection_handler(
     Extension(scope): Extension<TenantScope>,
     Path(name): Path<String>,
 ) -> Response {
-    let key = scoped_key(&scope, &name);
+    to_the_end(async move {
+        let key = scoped_key(&scope, &name);
 
-    // Verify existence/scope + collect the doc keys to drop, under a SHORT read
-    // lock. Metadata is NOT mutated yet — deletion is durable-first.
-    let (backend, doc_keys_to_remove) = {
-        let store = state.store.read().await;
-        match store.collections.get(&key) {
-            Some(col) => {
-                if let Some(ws) = &scope.workspace_id {
-                    if col.workspace_id.as_deref() != Some(ws.as_str()) {
-                        return (
-                            StatusCode::NOT_FOUND,
-                            Json(ErrorResponse {
-                                error: "Collection not found".to_string(),
-                            }),
-                        )
-                            .into_response();
+        // Verify existence/scope + collect the doc keys to drop, under a SHORT read
+        // lock. Metadata is NOT mutated yet — deletion is durable-first.
+        let (backend, doc_keys_to_remove) = {
+            let store = state.store.read().await;
+            match store.collections.get(&key) {
+                Some(col) => {
+                    if let Some(ws) = &scope.workspace_id {
+                        if col.workspace_id.as_deref() != Some(ws.as_str()) {
+                            return (
+                                StatusCode::NOT_FOUND,
+                                Json(ErrorResponse {
+                                    error: "Collection not found".to_string(),
+                                }),
+                            )
+                                .into_response();
+                        }
                     }
                 }
+                _ => {
+                    return (
+                        StatusCode::NOT_FOUND,
+                        Json(ErrorResponse {
+                            error: "Collection not found".to_string(),
+                        }),
+                    )
+                        .into_response()
+                }
             }
-            _ => {
-                return (
-                    StatusCode::NOT_FOUND,
-                    Json(ErrorResponse {
-                        error: "Collection not found".to_string(),
-                    }),
-                )
-                    .into_response()
-            }
-        }
-        let doc_keys: Vec<String> = store
-            .documents
-            .iter()
-            .filter(|(_, d)| {
-                d.tenant_id == scope.tenant_id
-                    && d.app_id == scope.app_id
-                    && d.collection.as_deref() == Some(name.as_str())
-                    && match &scope.workspace_id {
-                        Some(ws) => d.workspace_id.as_deref() == Some(ws.as_str()),
-                        None => true,
-                    }
-            })
-            .map(|(k, _)| k.clone())
-            .collect();
-        (store.backend.clone(), doc_keys)
-    };
+            let doc_keys: Vec<String> = store
+                .documents
+                .iter()
+                .filter(|(_, d)| {
+                    d.tenant_id == scope.tenant_id
+                        && d.app_id == scope.app_id
+                        && d.collection.as_deref() == Some(name.as_str())
+                        && match &scope.workspace_id {
+                            Some(ws) => d.workspace_id.as_deref() == Some(ws.as_str()),
+                            None => true,
+                        }
+                })
+                .map(|(k, _)| k.clone())
+                .collect();
+            (store.backend.clone(), doc_keys)
+        };
 
-    // Coordinate with ingestion: hold the per-doc publish locks for
-    // every affected document across the backend purge AND the metadata commit,
-    // so an in-flight ingest of one of these docs cannot interleave and leave
-    // searchable content behind a successful delete response. Acquired in a
-    // sorted, deduplicated order (see `lock_doc_keys`) so it cannot deadlock
-    // against a concurrent ingest/reset. In-process only — cross-replica
-    // deletion-epoch coordination is out of scope (see AppState::doc_locks); a
-    // doc created concurrently AFTER this snapshot legitimately post-dates the
-    // delete.
-    let _publish_locks = lock_doc_keys(&state, &doc_keys_to_remove).await;
+        // Coordinate with ingestion: hold the per-doc publish locks for
+        // every affected document across the backend purge AND the metadata commit,
+        // so an in-flight ingest of one of these docs cannot interleave and leave
+        // searchable content behind a successful delete response. Acquired in a
+        // sorted, deduplicated order (see `lock_doc_keys`) so it cannot deadlock
+        // against a concurrent ingest/reset. In-process only — cross-replica
+        // deletion-epoch coordination is out of scope (see AppState::doc_locks); a
+        // doc created concurrently AFTER this snapshot legitimately post-dates the
+        // delete.
+        let _publish_locks = lock_doc_keys(&state, &doc_keys_to_remove).await;
 
-    // Backend-native filtered deletion FIRST (chunks + doc manifests + the
-    // colmeta manifest all carry `_collection`), result CHECKED. `_kind` is left
-    // unconstrained so manifests go too. Fail closed (503) on backend error so
-    // deleted content can never remain searchable behind a success response.
-    let filter = kumbukumbu_rag_core::ScopeFilter {
-        tenant_id: Some(scope.tenant_id.clone()),
-        app_id: Some(scope.app_id.clone()),
-        workspace_id: scope.workspace_id.clone(),
-        collection: Some(name.clone()),
-        ..Default::default()
-    };
-    if let Err(e) = sem_delete_by_filter(&state, &backend, &filter).await {
-        tracing::error!(error = %e, collection = %name,
+        // Backend-native filtered deletion FIRST (chunks + doc manifests + the
+        // colmeta manifest all carry `_collection`), result CHECKED. `_kind` is left
+        // unconstrained so manifests go too. Fail closed (503) on backend error so
+        // deleted content can never remain searchable behind a success response.
+        let filter = kumbukumbu_rag_core::ScopeFilter {
+            tenant_id: Some(scope.tenant_id.clone()),
+            app_id: Some(scope.app_id.clone()),
+            workspace_id: scope.workspace_id.clone(),
+            collection: Some(name.clone()),
+            ..Default::default()
+        };
+        if let Err(e) = sem_delete_by_filter(&state, &backend, &filter).await {
+            tracing::error!(error = %e, collection = %name,
             "delete_collection: backend delete failed; failing closed (503)");
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(ErrorResponse {
-                error: format!("Backend deletion failed, not confirmed durable; retry: {e}"),
-            }),
-        )
-            .into_response();
-    }
-
-    // Backend delete confirmed — drop the authoritative metadata.
-    let removed_docs = {
-        let mut store = state.store.write().await;
-        for doc_key in &doc_keys_to_remove {
-            store.take_vectors_for_doc(doc_key);
-            store.documents.remove(doc_key);
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(ErrorResponse {
+                    error: format!("Backend deletion failed, not confirmed durable; retry: {e}"),
+                }),
+            )
+                .into_response();
         }
-        store.collections.remove(&key);
-        doc_keys_to_remove.len()
-    };
 
-    (
-        StatusCode::OK,
-        Json(serde_json::json!({
-            "success": true,
-            "documents_removed": removed_docs,
-        })),
-    )
-        .into_response()
+        // Backend delete confirmed — drop the authoritative metadata.
+        let removed_docs = {
+            let mut store = state.store.write().await;
+            for doc_key in &doc_keys_to_remove {
+                store.take_vectors_for_doc(doc_key);
+                store.documents.remove(doc_key);
+            }
+            // Without a workspace the purge above took that name in all of them.
+            store.collections.retain(|_, col| {
+                !(col.tenant_id == scope.tenant_id
+                    && col.app_id == scope.app_id
+                    && col.name == name
+                    && (scope.workspace_id.is_none() || col.workspace_id == scope.workspace_id))
+            });
+            doc_keys_to_remove.len()
+        };
+
+        (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "success": true,
+                "documents_removed": removed_docs,
+            })),
+        )
+            .into_response()
+    })
+    .await
 }
 
 // ============================================================================
@@ -3822,7 +3875,8 @@ async fn admin_reset_handler(
     State(state): State<AppState>,
     Extension(scope): Extension<TenantScope>,
 ) -> Response {
-    reset_scope(&state, &scope.tenant_id, Some(&scope.app_id)).await
+    to_the_end(async move { reset_scope(&state, &scope.tenant_id, Some(&scope.app_id)).await })
+        .await
 }
 
 /// Clears the tenant from EVERY application, including ones only a direct
@@ -3832,7 +3886,7 @@ async fn admin_tenant_reset_handler(
     State(state): State<AppState>,
     Extension(scope): Extension<TenantScope>,
 ) -> Response {
-    reset_scope(&state, &scope.tenant_id, None).await
+    to_the_end(async move { reset_scope(&state, &scope.tenant_id, None).await }).await
 }
 
 /// One tenant's data in one application, or in all of them when `app` is None.
@@ -4020,6 +4074,18 @@ fn scoped_key(scope: &TenantScope, id: &str) -> String {
     )
 }
 
+/// Metadata without the keys the server keeps for itself (`_…`): never given
+/// back, and a `_collection` or `_workspace_id` would pass for the document's own.
+fn without_reserved(
+    metadata: &HashMap<String, serde_json::Value>,
+) -> HashMap<String, serde_json::Value> {
+    metadata
+        .iter()
+        .filter(|(key, _)| !key.starts_with('_'))
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect()
+}
+
 /// Build a durable CHUNK payload: user metadata + scope tags + `_kind=chunk` +
 /// `_text` + `_version`, so search results and restart reconstruction have
 /// everything they need.
@@ -4033,7 +4099,7 @@ fn build_chunk_payload(
     domain: &Option<String>,
     collection: &Option<String>,
 ) -> Option<serde_json::Value> {
-    let mut payload = user_meta.clone();
+    let mut payload = without_reserved(user_meta);
     payload.insert("_kind".to_string(), serde_json::json!(KIND_CHUNK));
     payload.insert("_doc_id".to_string(), serde_json::json!(doc_id));
     payload.insert("_tenant_id".to_string(), serde_json::json!(scope.tenant_id));
@@ -4067,7 +4133,7 @@ fn build_doc_manifest(doc: &Document, chunk_ids: &[u64]) -> kumbukumbu_rag_core:
         doc.workspace_id.as_deref(),
         &doc.id,
     );
-    let mut payload = doc.metadata.clone();
+    let mut payload = without_reserved(&doc.metadata);
     payload.insert("_kind".to_string(), serde_json::json!(KIND_DOCMETA));
     payload.insert("_doc_id".to_string(), serde_json::json!(doc.id));
     payload.insert("_tenant_id".to_string(), serde_json::json!(doc.tenant_id));
@@ -5791,6 +5857,175 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_document_stored_whole_does_not_come_back_whole() {
+        std::env::remove_var("KUMBUKUMBU_RAG_API_KEY");
+        std::env::remove_var("KUMBUKUMBU_RAG_SEARCH_TEXT_CHARS");
+        std::env::set_var("KUMBUKUMBU_RAG_ALLOW_INSECURE", "true");
+        let app = test_app();
+        let document = serde_json::json!({"id": "big", "text": "word ".repeat(20_000)});
+        let req = json_request_with_tenant("POST", "/documents", document, "t", "a");
+        assert_eq!(
+            app.clone().oneshot(req).await.unwrap().status(),
+            StatusCode::CREATED
+        );
+        let query = serde_json::json!({"query": "word", "k": usize::MAX});
+        let req = json_request_with_tenant("POST", "/search", query, "t", "a");
+        let body = body_json(app.oneshot(req).await.unwrap().into_body()).await;
+        let text = body["results"][0]["text"].as_str().unwrap();
+        assert_eq!(text.chars().count(), 8192 + "...".len());
+        std::env::remove_var("KUMBUKUMBU_RAG_ALLOW_INSECURE");
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn an_id_sent_twice_keeps_its_last_text_and_can_be_deleted() {
+        std::env::remove_var("KUMBUKUMBU_RAG_API_KEY");
+        std::env::set_var("KUMBUKUMBU_RAG_ALLOW_INSECURE", "true");
+        let app = test_app();
+        let found = |app: Router| async move {
+            let query = serde_json::json!({"query": "first second", "k": 10});
+            let req = json_request_with_tenant("POST", "/search", query, "t", "a");
+            let body = body_json(app.oneshot(req).await.unwrap().into_body()).await;
+            let results = body["results"].as_array().unwrap().iter();
+            results
+                .map(|r| r["text"].as_str().unwrap().to_string())
+                .collect::<Vec<_>>()
+        };
+        let ingest = serde_json::json!({"documents": [
+            {"id": "d", "text": "first"}, {"id": "d", "text": "second"}
+        ]});
+        let req = json_request_with_tenant("POST", "/ingest", ingest, "t", "a");
+        assert_eq!(
+            app.clone().oneshot(req).await.unwrap().status(),
+            StatusCode::CREATED
+        );
+        assert_eq!(found(app.clone()).await, ["second"]);
+
+        let req =
+            json_request_with_tenant("DELETE", "/documents/d", serde_json::json!({}), "t", "a");
+        assert_eq!(
+            app.clone().oneshot(req).await.unwrap().status(),
+            StatusCode::OK
+        );
+        assert!(found(app).await.is_empty());
+        std::env::remove_var("KUMBUKUMBU_RAG_ALLOW_INSECURE");
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_scope_that_cannot_be_read_is_refused() {
+        std::env::remove_var("KUMBUKUMBU_RAG_API_KEY");
+        std::env::set_var("KUMBUKUMBU_RAG_ALLOW_INSECURE", "true");
+        let app = test_app();
+        for header in ["x-tenant-id", "x-app-id", "x-workspace-id"] {
+            let mut req = get_request("/documents");
+            let name = axum::http::HeaderValue::from_bytes("café".as_bytes()).unwrap();
+            req.headers_mut().insert(header, name);
+            let resp = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+            let body = body_json(resp.into_body()).await;
+            assert!(body["error"].as_str().unwrap().contains(header));
+        }
+        std::env::remove_var("KUMBUKUMBU_RAG_ALLOW_INSECURE");
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn metadata_cannot_pass_for_the_documents_own_scope() {
+        std::env::remove_var("KUMBUKUMBU_RAG_API_KEY");
+        std::env::set_var("KUMBUKUMBU_RAG_ALLOW_INSECURE", "true");
+        let app = test_app();
+        let ingest = serde_json::json!({"documents": [{
+            "id": "d", "text": "word", "metadata": {"_collection": "c", "kept": 1}
+        }]});
+        let req = json_request_with_tenant("POST", "/ingest", ingest, "t", "a");
+        app.clone().oneshot(req).await.unwrap();
+        let query = serde_json::json!({"query": "word"});
+        let req = json_request_with_tenant("POST", "/search/c", query.clone(), "t", "a");
+        let body = body_json(app.clone().oneshot(req).await.unwrap().into_body()).await;
+        assert!(body["results"].as_array().unwrap().is_empty());
+        let req = json_request_with_tenant("POST", "/search", query, "t", "a");
+        let body = body_json(app.oneshot(req).await.unwrap().into_body()).await;
+        assert_eq!(
+            body["results"][0]["metadata"],
+            serde_json::json!({"kept": 1})
+        );
+        std::env::remove_var("KUMBUKUMBU_RAG_ALLOW_INSECURE");
+    }
+
+    /// An ingest killed before its manifest, and a chunk whose document is gone.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn chunks_without_a_manifest_do_not_keep_the_server_from_starting() {
+        let flaky = Arc::new(FlakyBackend::new());
+        let backend: Backend = flaky.clone();
+        let scope = TenantScope {
+            tenant_id: "t".to_string(),
+            app_id: "a".to_string(),
+            workspace_id: None,
+        };
+        let point = |id, doc: &str, published: bool| {
+            let mut payload =
+                build_chunk_payload(&HashMap::new(), doc, &scope, "word", "v1", &None, &None)
+                    .unwrap();
+            payload["_published"] = published.into();
+            kumbukumbu_rag_core::Point {
+                id,
+                vector: manifest_sentinel_vector(),
+                payload: Some(payload),
+            }
+        };
+        let points = vec![point(1, "interrupted", false), point(2, "deleted", true)];
+        backend.upsert_batch(points).await.unwrap();
+
+        // A manifest may be among what a partial scan did not see.
+        flaky.partial_scan.store(true, Ordering::Relaxed);
+        let mut store = vs_with_backend_arc(backend.clone());
+        assert!(!store.hydrate().await.complete);
+        assert_eq!(backend.get_points(&[2]).await.unwrap().len(), 1);
+
+        flaky.partial_scan.store(false, Ordering::Relaxed);
+        let mut store = vs_with_backend_arc(backend.clone());
+        assert!(store.hydrate().await.complete);
+        assert!(store.documents.is_empty());
+        assert_eq!(backend.get_points(&[2]).await.unwrap().len(), 0);
+        assert_eq!(backend.get_points(&[1]).await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_document_survives_a_client_that_leaves_while_it_is_replaced() {
+        std::env::remove_var("KUMBUKUMBU_RAG_API_KEY");
+        std::env::set_var("KUMBUKUMBU_RAG_ALLOW_INSECURE", "true");
+        for route in ["/ingest", "/documents"] {
+            let flaky = Arc::new(FlakyBackend::new());
+            let app = build_router(state_from_store(vs_with_backend_arc(flaky.clone())));
+            let write = |text: &str| {
+                let document = serde_json::json!({"id": "d", "text": text});
+                let body = match route {
+                    "/ingest" => serde_json::json!({ "documents": [document] }),
+                    _ => document,
+                };
+                json_request_with_tenant("POST", route, body, "t", "a")
+            };
+            app.clone().oneshot(write("word old")).await.unwrap();
+
+            flaky.publish_ms.store(60, Ordering::Relaxed);
+            let leaving = app.clone().oneshot(write("word new"));
+            let gone = tokio::time::timeout(std::time::Duration::from_millis(90), leaving).await;
+            assert!(gone.is_err(), "the request was to be dropped halfway");
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+
+            let query = serde_json::json!({"query": "word"});
+            let req = json_request_with_tenant("POST", "/search", query, "t", "a");
+            let body = body_json(app.oneshot(req).await.unwrap().into_body()).await;
+            assert_eq!(body["results"][0]["text"], "word new", "{route}: {body}");
+        }
+        std::env::remove_var("KUMBUKUMBU_RAG_ALLOW_INSECURE");
+    }
+
     // ── Ingest request-level limits reject before expensive work ──
     fn _doc(id: &str, text: &str) -> DocumentInput {
         DocumentInput {
@@ -6218,7 +6453,7 @@ mod tests {
     }
 
     // ====================================================================
-    // Test doubles + helpers for C1–C5 (all in-memory, no live backend).
+    // Test doubles + helpers (all in-memory, no live backend).
     // ====================================================================
 
     /// A backend that DELEGATES to an interior in-memory store but can be told
@@ -6230,6 +6465,9 @@ mod tests {
         fail_read: AtomicBool,
         /// Batches written before one fails; `usize::MAX` never does.
         batches_left: AtomicUsize,
+        /// How long each publication step takes.
+        publish_ms: AtomicUsize,
+        partial_scan: AtomicBool,
     }
     impl FlakyBackend {
         fn new() -> Self {
@@ -6239,6 +6477,8 @@ mod tests {
                 fail_delete: AtomicBool::new(false),
                 fail_read: AtomicBool::new(false),
                 batches_left: AtomicUsize::new(usize::MAX),
+                publish_ms: AtomicUsize::new(0),
+                partial_scan: AtomicBool::new(false),
             }
         }
     }
@@ -6305,6 +6545,8 @@ mod tests {
             if self.fail_upsert.load(Ordering::Relaxed) {
                 return Err(kumbukumbu_rag_core::Error::from("injected upsert failure"));
             }
+            let pause = self.publish_ms.load(Ordering::Relaxed) as u64;
+            tokio::time::sleep(std::time::Duration::from_millis(pause)).await;
             self.inner.set_payload(ids, payload).await
         }
         async fn search(
@@ -6334,7 +6576,9 @@ mod tests {
         async fn scroll_all(
             &self,
         ) -> kumbukumbu_rag_core::Result<kumbukumbu_rag_core::ScrollAllResult> {
-            self.inner.scroll_all().await
+            let mut all = self.inner.scroll_all().await?;
+            all.complete &= !self.partial_scan.load(Ordering::Relaxed);
+            Ok(all)
         }
         async fn count(&self) -> kumbukumbu_rag_core::Result<u64> {
             self.inner.count().await
@@ -7360,7 +7604,7 @@ mod tests {
     }
 
     // ====================================================================
-    // C4 (live): server-level restart against a REAL Qdrant — exercises the
+    // Live: server-level restart against a REAL Qdrant — exercises the
     // manifest publish/hydrate path end-to-end. Gated on KUMBUKUMBU_RAG_QDRANT_URL.
     // ====================================================================
     async fn qdrant_backend_or_skip(coll: &str) -> Option<Backend> {
@@ -7495,7 +7739,7 @@ mod tests {
         )
     }
 
-    // ── C3 (live): upgrade a PRE-MANIFEST *real Qdrant* collection. Exercises the
+    // ── Live: upgrade a PRE-MANIFEST *real Qdrant* collection. Exercises the
     // string-chunk-id round-trip that the in-memory backend can't surface (Qdrant
     // corrupts large numeric payload ids). Gated on KUMBUKUMBU_RAG_QDRANT_URL. ──
     #[tokio::test]
@@ -7625,7 +7869,7 @@ mod tests {
     }
 
     // ====================================================================
-    // C2 (durable published marker): a failed GC of the superseded version
+    // Durable published marker: a failed GC of the superseded version
     // leaves those chunks PRESENT but EXCLUDED (the `_published=false`
     // tombstone), never stale-visible; a restart re-derives and retries the GC.
     // ====================================================================
