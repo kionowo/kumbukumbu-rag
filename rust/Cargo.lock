@@ -1548,7 +1548,7 @@ dependencies = [
 [[package]]
 name = "kumbukumbu-embeddings"
 version = "0.1.1"
-source = "git+https://github.com/kionowo/kumbukumbu-embeddings?rev=bbc62e8#bbc62e8e4486793be8e6274a3621a2629b3f262f"
+source = "git+https://github.com/kionowo/kumbukumbu-embeddings?rev=e0f0ead#e0f0eadebb7ee376209e5cdd2913f3811c05581a"
 dependencies = [
  "async-trait",
  "blake3",

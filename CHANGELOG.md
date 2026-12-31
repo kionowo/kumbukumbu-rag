@@ -93,6 +93,8 @@ Rust core:
 
 Also:
 
+- A remote embedding server that answers a batch in another order no longer gives a
+  text another text's vector.
 - The benchmark script comparing Rust and Python chunking is gone: it measured
   nothing and printed figures written in it.
 - Server and CLI report the version they were built with.
