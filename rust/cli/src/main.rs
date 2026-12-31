@@ -19,10 +19,7 @@ use serde_json::json;
 
 #[derive(Parser, Debug)]
 #[command(name = "kumbukumbu-rag")]
-#[command(
-    about = "Kumbukumbu RAG - Retrieval Augmented Generation CLI",
-    version = "0.1.0"
-)]
+#[command(about = "Kumbukumbu RAG - Retrieval Augmented Generation CLI", version)]
 #[command(author = "Kumbukumbu Contributors")]
 struct Cli {
     #[command(subcommand)]
@@ -837,7 +834,7 @@ async fn handle_info(store: Arc<Mutex<CliVectorStore>>) -> Result<(), String> {
 
     println!("\n📦 Application:");
     println!("  Name: kumbukumbu-rag");
-    println!("  Version: 0.1.0");
+    println!("  Version: {}", env!("CARGO_PKG_VERSION"));
     println!("  Type: CLI Tool & REST API");
 
     println!("\n💻 System:");

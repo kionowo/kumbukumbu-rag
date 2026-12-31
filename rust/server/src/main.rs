@@ -2121,7 +2121,7 @@ async fn health_handler(State(state): State<AppState>) -> Json<HealthResponse> {
     let drift = qdrant.as_ref().is_some_and(|q| !q.compatible);
     Json(HealthResponse {
         status: if drift { "degraded" } else { "healthy" }.to_string(),
-        version: "0.1.0".to_string(),
+        version: env!("CARGO_PKG_VERSION").to_string(),
         uptime_seconds: uptime,
         timestamp,
         qdrant,
@@ -2233,7 +2233,7 @@ async fn metrics_handler(State(state): State<AppState>) -> String {
 async fn info_handler() -> Json<InfoResponse> {
     Json(InfoResponse {
         name: "kumbukumbu-rag-server".to_string(),
-        version: "0.1.0".to_string(),
+        version: env!("CARGO_PKG_VERSION").to_string(),
         os: std::env::consts::OS.to_string(),
         arch: std::env::consts::ARCH.to_string(),
     })
@@ -2684,16 +2684,18 @@ async fn ingest_batch_handler(
 // Search Handlers
 // ============================================================================
 
-/// How many characters of its passage a search result carries. 0 is all of them.
+/// How many characters of its passage a search result carries. 0, the default, is
+/// all of them: a passage is already no longer than the `chunk_size` it was
+/// ingested with.
 fn search_text_chars() -> usize {
-    match env_usize("KUMBUKUMBU_RAG_SEARCH_TEXT_CHARS", 100) {
+    match env_usize("KUMBUKUMBU_RAG_SEARCH_TEXT_CHARS", 0) {
         0 => usize::MAX,
         chars => chars,
     }
 }
 
 /// Filtered search candidate carrying the FULL chunk text. Reranking scores
-/// the whole chunk; the response carries its first `search_text_chars`.
+/// the whole chunk; the response carries `search_text_chars` of it.
 struct SearchCandidate {
     doc_id: String,
     score: f32,
@@ -5780,7 +5782,7 @@ mod tests {
         std::env::remove_var("KUMBUKUMBU_RAG_SEARCH_TEXT_CHARS");
         std::env::remove_var("KUMBUKUMBU_RAG_ALLOW_INSECURE");
 
-        assert_eq!(texts[0].chars().count(), 100 + "...".len());
+        assert_eq!(texts[0].trim(), passage.trim());
         assert_eq!(texts[2], "é word ...");
         assert_eq!(texts[4].trim(), passage.trim());
         assert_eq!(

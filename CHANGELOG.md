@@ -2,9 +2,12 @@
 
 ## [Unreleased]
 
-- Server: `KUMBUKUMBU_RAG_SEARCH_TEXT_CHARS` sets how many characters of its
-  passage a search result carries. `0` returns the whole passage; the default
-  stays 100.
+## 0.1.1
+
+- **Server: a search result carries its whole passage.** 0.1.0 cut it to 100
+  characters, too little to answer from. `KUMBUKUMBU_RAG_SEARCH_TEXT_CHARS` sets
+  a limit; `100` restores the previews of 0.1.0.
+- Server and CLI report the version they were built with.
 - Server: without `KUMBUKUMBU_RAG_EMBEDDING_MODEL_PATH`, only `./models/embedding`
   is tried. A directory beside the checkout no longer is.
 

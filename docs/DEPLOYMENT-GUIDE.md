@@ -460,7 +460,7 @@ The provider table (default models, sizes, keys) is the one in
 
 | Variable | Required | Description |
 |---|---|---|
-| `KUMBUKUMBU_RAG_SEARCH_TEXT_CHARS` | No | Characters of its passage a search result carries (default `100`). `0` returns the whole passage, for a client that hands it to a language model. Reranking always reads the whole passage. |
+| `KUMBUKUMBU_RAG_SEARCH_TEXT_CHARS` | No | Characters of its passage a search result carries. `0`, the default, is the whole passage, which is what a language model needs. Set `100` for the previews of 0.1.0. Reranking always reads the whole passage. |
 | `KUMBUKUMBU_RAG_RERANK_PROVIDER` | No | `local` (ONNX cross-encoder), `remote` (HTTP) or `disabled`. Unset → `remote` when an API URL is set, otherwise `disabled`. |
 | `KUMBUKUMBU_RAG_RERANK_MODEL_DIR` | With `local` | Cross-encoder model directory. |
 | `KUMBUKUMBU_RAG_RERANK_API_URL` | With `remote` | Reranking endpoint. |

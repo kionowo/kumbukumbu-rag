@@ -4,7 +4,7 @@ Kumbukumbu RAG - Retrieval-Augmented Generation for Python.
 A high-performance RAG system with Rust core and Python bindings.
 """
 
-__version__ = "0.1.0"
+__version__ = "0.1.1"
 
 try:
     # Low-level Rust extension module built with PyO3.

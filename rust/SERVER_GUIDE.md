@@ -209,7 +209,7 @@ GET /health
 ```json
 {
   "status": "healthy",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "uptime_seconds": 3600,
   "timestamp": 1704067200,
   "qdrant": {"server": "1.21.0", "client": "1.21.0", "compatible": true}
@@ -279,7 +279,7 @@ GET /info
 ```json
 {
   "name": "kumbukumbu-rag-server",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "os": "linux",
   "arch": "x86_64"
 }
@@ -428,9 +428,9 @@ Content-Type: application/json
 }
 ```
 
-`text` is the first 100 characters of the passage found.
-`KUMBUKUMBU_RAG_SEARCH_TEXT_CHARS` changes that number; `0` returns the whole
-passage, which is what a language model needs.
+`text` is the whole passage found, at most the `chunk_size` of its ingestion.
+`KUMBUKUMBU_RAG_SEARCH_TEXT_CHARS` cuts it, for a client that only shows a
+preview.
 
 #### Search in Collection
 ```bash

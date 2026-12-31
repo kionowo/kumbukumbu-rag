@@ -1566,7 +1566,7 @@ dependencies = [
 
 [[package]]
 name = "kumbukumbu-rag"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "kumbukumbu-rag-core",
  "pyo3",
@@ -1579,7 +1579,7 @@ dependencies = [
 
 [[package]]
 name = "kumbukumbu-rag-cli"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "clap",
@@ -1594,7 +1594,7 @@ dependencies = [
 
 [[package]]
 name = "kumbukumbu-rag-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1621,7 +1621,7 @@ dependencies = [
 
 [[package]]
 name = "kumbukumbu-rag-server"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "axum",
